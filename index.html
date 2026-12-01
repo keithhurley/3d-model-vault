@@ -4,6 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>3D Model Vault</title>
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <meta name="theme-color" content="#ff5a1f" />
+  <link rel="apple-touch-icon" href="./icons/icon-192.png" />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect x='4' y='4' width='56' height='56' rx='10' fill='%2328282d' stroke='%23ff5a1f' stroke-width='4'/%3E%3Crect x='10' y='10' width='44' height='44' rx='6' fill='%23161618'/%3E%3Crect x='13' y='21' width='38' height='22' rx='4' fill='%23ff5a1f'/%3E%3Ctext x='32' y='37' text-anchor='middle' font-family='monospace' font-weight='900' font-size='16' fill='%23111113'%3E3D%3C/text%3E%3C/svg%3E" />
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
@@ -457,6 +460,18 @@
           </a>
           <span class="text-[11px]" style="color: var(--muted);">← Drag to Bookmarks Bar</span>
         </div>
+      </div>
+
+      <div class="vault-card p-6 space-y-3">
+        <div class="flex items-center justify-between gap-3">
+          <h2 class="text-sm font-bold">Android Share Sheet (PWA)</h2>
+          <button id="installPwaBtn" type="button" onclick="promptPwaInstall()" class="hidden vault-btn-primary px-3 py-1.5 text-xs">
+            Install App
+          </button>
+        </div>
+        <p class="text-xs leading-relaxed" style="color: var(--muted);">
+          On Android Chrome, open the browser menu (<strong>⋮</strong>) and tap <strong>Add to Home screen</strong> → <strong>Install</strong>. Once installed, <strong>3D Vault</strong> appears in your Android Share Sheet so you can share any MakerWorld, Printables, Thingiverse, or browser link straight into the <strong>+ Import</strong> tab.
+        </p>
       </div>
 
       <div class="vault-card p-6 space-y-4">
@@ -4345,18 +4360,45 @@
 
     function handleBookmarkletParams() {
       const params = new URLSearchParams(window.location.search);
-      if (!params.get('ingest')) return false;
-      const title = params.get('title') || '';
-      const url = params.get('url') || '';
-      const author = params.get('author') || '';
+      const isBookmarklet = Boolean(params.get('ingest'));
+      const shareTitle = params.get('share_title') || '';
+      const shareText = params.get('share_text') || '';
+      const shareUrl = params.get('share_url') || '';
+      const isShareTarget = Boolean(shareTitle || shareText || shareUrl);
+
+      if (!isBookmarklet && !isShareTarget) return false;
+
+      // Android apps often embed the shared URL inside share_text instead of share_url
+      const textUrlMatch = shareText.match(/https?:\/\/[^\s]+/i);
+      const url = (params.get('url') || shareUrl || (textUrlMatch ? textUrlMatch[0] : '')).trim();
+      const cleanedShareTextTitle = shareText.replace(/https?:\/\/[^\s]+/gi, '').trim();
+      const title = (params.get('title') || shareTitle || cleanedShareTextTitle).trim();
+      const author = (params.get('author') || '').trim();
+
       switchTab('ingest');
-      if (title) document.getElementById('formTitle').value = title;
+      if (title) {
+        document.getElementById('formTitle').value = title;
+        autoSuggestCategoryFromTitle();
+      }
       if (url) {
         document.getElementById('formUrl').value = url;
         autoDetectSourceFromUrl();
         toggleSourceFields();
       }
       if (author) document.getElementById('formAuthor').value = author;
+
+      if (isShareTarget) {
+        const statusEl = document.getElementById('droppedFileStatus');
+        if (statusEl) {
+          statusEl.textContent = url
+            ? 'Shared link pre-filled from Android! Tap Save Model below to add it to your vault.'
+            : 'Shared text pre-filled! Paste the model URL if needed, then tap Save Model.';
+        }
+      }
+
+      if (window.history && window.history.replaceState) {
+        window.history.replaceState({}, document.title, window.location.pathname);
+      }
       return true;
     }
 
@@ -4888,7 +4930,31 @@
       }
     }
 
+    let deferredInstallPrompt = null;
+    window.addEventListener('beforeinstallprompt', (e) => {
+      e.preventDefault();
+      deferredInstallPrompt = e;
+      const btn = document.getElementById('installPwaBtn');
+      if (btn) btn.classList.remove('hidden');
+    });
+
+    async function promptPwaInstall() {
+      if (!deferredInstallPrompt) return;
+      deferredInstallPrompt.prompt();
+      await deferredInstallPrompt.userChoice;
+      deferredInstallPrompt = null;
+      const btn = document.getElementById('installPwaBtn');
+      if (btn) btn.classList.add('hidden');
+    }
+
+    function registerServiceWorker() {
+      if ('serviceWorker' in navigator && (window.location.protocol === 'https:' || window.location.hostname === 'localhost')) {
+        navigator.serviceWorker.register('./sw.js').catch(() => {});
+      }
+    }
+
     window.addEventListener('DOMContentLoaded', async () => {
+      registerServiceWorker();
       loadState();
       initThreeViewer();
       setupDragAndDrop();
