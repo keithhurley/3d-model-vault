@@ -1425,7 +1425,9 @@
     function saveModels() {
       try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(models.map(serializeModel)));
-      } catch (e) {}
+      } catch (e) {
+        console.warn('localStorage save failed (likely quota exceeded):', e);
+      }
       mergeModelCategoriesIntoList();
       renderAll();
       if (activeDrawerModelId) renderDrawerContent(activeDrawerModelId);
@@ -1462,15 +1464,24 @@
     }
 
     async function syncModelToFirebase(model) {
-      if (!cloudConfig.firebaseUrl || !model || !model.id) return;
+      if (!cloudConfig.firebaseUrl || !model || !model.id) {
+        return { ok: false, skipped: true, error: 'Firebase URL not configured' };
+      }
       try {
-        await firebaseFetch(`models/${encodeURIComponent(model.id)}`, {
+        const res = await firebaseFetch(`models/${encodeURIComponent(model.id)}`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(serializeModel(model))
-        }, 15000);
+        }, 20000);
+        if (!res.ok) {
+          const errText = await res.text().catch(() => '');
+          console.warn(`Firebase sync failed (HTTP ${res.status}):`, errText);
+          return { ok: false, status: res.status, error: errText || `HTTP ${res.status}` };
+        }
+        return { ok: true, status: res.status };
       } catch (e) {
         console.warn('Firebase sync failed:', e);
+        return { ok: false, error: e?.message || String(e) };
       }
     }
 
@@ -2974,17 +2985,20 @@
       if (file) processIngestedFile(file);
     }
 
-    function resizeDataUrl(dataUrl, maxWidth = 320) {
+    function resizeDataUrl(dataUrl, maxDim = 360) {
       return new Promise((resolve) => {
         const img = new Image();
         img.onload = () => {
-          const scale = Math.min(1, maxWidth / (img.width || maxWidth));
+          const longest = Math.max(img.width || maxDim, img.height || maxDim);
+          const scale = Math.min(1, maxDim / (longest || 1));
           const canvas = document.createElement('canvas');
-          canvas.width = Math.round(img.width * scale);
-          canvas.height = Math.round(img.height * scale);
+          canvas.width = Math.max(1, Math.round(img.width * scale));
+          canvas.height = Math.max(1, Math.round(img.height * scale));
           const ctx = canvas.getContext('2d');
+          ctx.fillStyle = '#18181b';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
           ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-          resolve(canvas.toDataURL('image/png'));
+          resolve(canvas.toDataURL('image/jpeg', 0.82));
         };
         img.onerror = () => resolve(dataUrl);
         img.src = dataUrl;
@@ -4251,21 +4265,37 @@
       if (!file || !id) return;
       const m = models.find((x) => x.id === id);
       if (!m) return;
+      if (activeDrawerModelId === id) {
+        setDrawerHeroStatus('Compressing and saving preview photo...');
+      }
       const reader = new FileReader();
       reader.onload = async () => {
         try {
-          const compact = await resizeDataUrl(String(reader.result || ''), 320);
+          const compact = await resizeDataUrl(String(reader.result || ''), 360);
           m.thumbnailDataUrl = compact;
           delete m.thumbnailIsPlaceholder;
+          detectedPlaceholderModelIds.delete(m.id);
           saveModels();
-          syncModelToFirebase(m);
           if (activeDrawerModelId === id) {
             drawerPhotoUrl = compact;
             setDrawerViewerStatus('');
             setDrawerViewerMode('photo');
+            setDrawerHeroStatus(cloudConfig.firebaseUrl ? 'Syncing photo to Firebase...' : 'Preview photo saved locally!');
+          }
+          const syncRes = await syncModelToFirebase(m);
+          if (activeDrawerModelId === id) {
+            if (syncRes.ok) {
+              setDrawerHeroStatus('Preview photo saved & synced to Firebase!');
+            } else if (syncRes.skipped) {
+              setDrawerHeroStatus('Preview photo saved locally.');
+            } else {
+              const authHint = syncRes.status === 401 ? ' — sign in under Setup' : '';
+              setDrawerHeroStatus(`Photo shown locally, but Firebase sync failed (${syncRes.error || 'error'}${authHint}).`, true);
+            }
           }
           showQaStatus(`Updated preview photo for "${m.title}".`);
         } catch (err) {
+          if (activeDrawerModelId === id) setDrawerHeroStatus(`Could not save photo: ${err.message}`, true);
           showQaStatus(`Could not process image: ${err.message}`);
         }
       };
@@ -4422,12 +4452,19 @@
             if (!m) return;
             m.thumbnailDataUrl = compact;
             delete m.thumbnailIsPlaceholder;
+            detectedPlaceholderModelIds.delete(m.id);
             drawerPhotoUrl = compact;
             saveModels();
-            syncModelToFirebase(m);
             setDrawerViewerStatus('');
             setDrawerViewerMode('photo');
-            setDrawerHeroStatus('Pasted hero image saved!');
+            setDrawerHeroStatus(cloudConfig.firebaseUrl ? 'Syncing pasted photo to Firebase...' : 'Pasted hero image saved!');
+            const syncRes = await syncModelToFirebase(m);
+            if (syncRes.ok) {
+              setDrawerHeroStatus('Pasted hero image saved & synced to Firebase!');
+            } else if (!syncRes.skipped) {
+              const authHint = syncRes.status === 401 ? ' — sign in under Setup' : '';
+              setDrawerHeroStatus(`Pasted locally, but Firebase sync failed (${syncRes.error || 'error'}${authHint}).`, true);
+            }
           } else if (isIngestTab) {
             applyPendingHeroImagePreview(compact, true);
             const statusEl = document.getElementById('droppedFileStatus');
