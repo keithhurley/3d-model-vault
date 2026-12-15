@@ -6178,9 +6178,19 @@
       if (btn) btn.classList.add('hidden');
     }
 
+    let swRefreshing = false;
     function registerServiceWorker() {
       if ('serviceWorker' in navigator && (window.location.protocol === 'https:' || window.location.hostname === 'localhost')) {
-        navigator.serviceWorker.register('./sw.js').catch(() => {});
+        navigator.serviceWorker.addEventListener('controllerchange', () => {
+          if (swRefreshing) return;
+          swRefreshing = true;
+          window.location.reload();
+        });
+        navigator.serviceWorker.register('./sw.js?v=2', { updateViaCache: 'none' })
+          .then((reg) => {
+            reg.update().catch(() => {});
+          })
+          .catch(() => {});
       }
     }
 

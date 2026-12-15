@@ -1,4 +1,4 @@
-const CACHE_NAME = '3d-model-vault-shell-v1';
+const CACHE_NAME = '3d-model-vault-shell-v2';
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();
@@ -12,7 +12,7 @@ self.addEventListener('activate', (event) => {
   );
 });
 
-// Network-first for same-origin GET requests so app updates load immediately
+// Network-first (with no-cache on HTML navigations) so PWA updates load immediately
 // and external Firebase / Google Apps Script requests are never intercepted.
 self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
@@ -20,8 +20,13 @@ self.addEventListener('fetch', (event) => {
   const reqUrl = new URL(event.request.url);
   if (reqUrl.origin !== self.location.origin) return;
 
+  const isNav = event.request.mode === 'navigate' || reqUrl.pathname.endsWith('/') || reqUrl.pathname.endsWith('.html');
+  const fetchPromise = isNav
+    ? fetch(event.request, { cache: 'no-cache' })
+    : fetch(event.request);
+
   event.respondWith(
-    fetch(event.request)
+    fetchPromise
       .then((response) => {
         if (response && response.status === 200 && response.type === 'basic') {
           const clone = response.clone();
