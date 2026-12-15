@@ -414,17 +414,33 @@ function handleIngestUrl_(payload) {
  */
 function handleScrapeThumbnail_(payload) {
   const url = (payload.url || '').trim();
-  if (!url) return { ok: false, error: 'Missing url' };
+  const directImageUrl = (payload.imageUrl || '').trim();
+  if (!url && !directImageUrl) return { ok: false, error: 'Missing url' };
 
-  const scraped = scrapePageMetadata_(url);
-  if (!scraped.image) {
-    return { ok: false, error: 'No OpenGraph preview image found on page', scraped: scraped };
+  let scraped = { title: '', description: '', image: '', author: '', license: '' };
+  let targetImage = directImageUrl;
+  if (!targetImage && url) {
+    scraped = scrapePageMetadata_(url);
+    targetImage = scraped.image || '';
+  }
+  if (!targetImage) {
+    return { ok: false, error: 'No hero/OpenGraph preview image found on page (site may block scraping)', scraped: scraped };
   }
 
   let base64 = '';
   let mimeType = 'image/png';
   try {
-    const imgRes = withBackoff_(() => UrlFetchApp.fetch(scraped.image, { muteHttpExceptions: true }));
+    const imgHeaders = {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
+    };
+    if (url) imgHeaders['Referer'] = url;
+    const imgRes = withBackoff_(() =>
+      UrlFetchApp.fetch(targetImage, {
+        muteHttpExceptions: true,
+        followRedirects: true,
+        headers: imgHeaders
+      })
+    );
     if (imgRes.getResponseCode() === 200) {
       const blob = imgRes.getBlob();
       mimeType = blob.getContentType() || 'image/png';
@@ -434,7 +450,7 @@ function handleScrapeThumbnail_(payload) {
 
   return {
     ok: true,
-    imageUrl: scraped.image,
+    imageUrl: targetImage,
     mimeType: mimeType,
     base64: base64,
     title: scraped.title,
@@ -655,16 +671,29 @@ function scrapePageMetadata_(url) {
         muteHttpExceptions: true,
         followRedirects: true,
         headers: {
-          'User-Agent': 'Mozilla/5.0 (compatible; 3DModelVault/1.0)'
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'en-US,en;q=0.9'
         }
       })
     );
     if (res.getResponseCode() !== 200) return result;
     const html = res.getContentText();
 
-    result.title = matchMeta_(html, 'og:title') || matchTitleTag_(html);
+    result.title = matchMeta_(html, 'og:title') || matchMeta_(html, 'twitter:title') || matchTitleTag_(html);
     result.description = matchMeta_(html, 'og:description') || matchMeta_(html, 'description');
-    result.image = matchMeta_(html, 'og:image');
+    result.image =
+      matchMeta_(html, 'og:image:secure_url') ||
+      matchMeta_(html, 'og:image') ||
+      matchMeta_(html, 'twitter:image') ||
+      matchMeta_(html, 'twitter:image:src') ||
+      matchJsonLdImage_(html);
+    if (result.image && result.image.startsWith('//')) {
+      result.image = 'https:' + result.image;
+    } else if (result.image && result.image.startsWith('/')) {
+      const originMatch = url.match(/^(https?:\/\/[^\/]+)/i);
+      if (originMatch) result.image = originMatch[1] + result.image;
+    }
     result.author = matchMeta_(html, 'author');
   } catch (e) {
     // Sites behind strict Cloudflare challenges will fall back to user/bookmarklet fields
@@ -673,9 +702,32 @@ function scrapePageMetadata_(url) {
 }
 
 function matchMeta_(html, key) {
-  const re = new RegExp(`<meta[^>]+(?:property|name)=["']${key}["'][^>]+content=["']([^"']+)["']`, 'i');
-  const m = html.match(re);
+  const esc = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re1 = new RegExp(`<meta[^>]+(?:property|name)=["']${esc}["'][^>]+content=["']([^"']+)["']`, 'i');
+  const re2 = new RegExp(`<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["']${esc}["']`, 'i');
+  const m = html.match(re1) || html.match(re2);
   return m ? decodeHtmlEntities_(m[1].trim()) : '';
+}
+
+function matchJsonLdImage_(html) {
+  const blocks = html.match(/<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi) || [];
+  for (let i = 0; i < blocks.length; i++) {
+    try {
+      const inner = blocks[i].replace(/^<script[^>]*>|<\/script>$/gi, '').trim();
+      const parsed = JSON.parse(inner);
+      const items = Array.isArray(parsed) ? parsed : [parsed];
+      for (let j = 0; j < items.length; j++) {
+        const img = items[j] && items[j].image;
+        if (typeof img === 'string' && img) return img;
+        if (Array.isArray(img) && img.length) {
+          if (typeof img[0] === 'string') return img[0];
+          if (img[0] && img[0].url) return img[0].url;
+        }
+        if (img && typeof img === 'object' && img.url) return img.url;
+      }
+    } catch (e) {}
+  }
+  return '';
 }
 
 function matchTitleTag_(html) {

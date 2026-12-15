@@ -359,7 +359,7 @@
           <div id="externalSourceGroup" class="hidden sm:col-span-3 grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label class="block text-xs font-medium mb-1" style="color: var(--muted);">Source URL / Reference <span style="color: var(--accent);">*</span></label>
-              <input id="formUrl" type="url" oninput="autoDetectSourceFromUrl()" placeholder="https://makerworld.com/en/models/..." class="vault-input w-full px-3 py-1.5 text-xs" />
+              <input id="formUrl" type="url" oninput="autoDetectSourceFromUrl()" onblur="maybeAutoFetchHeroForFormUrl()" placeholder="https://makerworld.com/en/models/..." class="vault-input w-full px-3 py-1.5 text-xs" />
             </div>
             <div>
               <label class="block text-xs font-medium mb-1" style="color: var(--muted);">Author</label>
@@ -434,6 +434,9 @@
         <div class="flex items-center gap-2 flex-wrap shrink-0">
           <button onclick="batchGenerateMissingPictures(false)" class="vault-btn-primary px-3 py-1.5 text-xs">
             Extract Missing Previews
+          </button>
+          <button onclick="batchFetchHeroImages()" class="vault-btn-ghost px-3 py-1.5 text-xs" title="Try downloading the hero image from each model's Source URL (keeps file/3D preview as fallback)">
+            Fetch Hero Images (URL)
           </button>
           <button onclick="batchGenerateMissingPictures(true)" class="vault-btn-ghost px-3 py-1.5 text-xs" title="Download STL/3MF/ZIP files from Google Drive to replace placeholder box thumbnails with real previews">
             Rebuild All Previews from Drive
@@ -943,6 +946,9 @@
     let pendingCustomGeometry = null;
     let pendingThumbnailDataUrl = '';
     let pendingThumbnailBase64 = '';
+    let pendingThumbnailIsHero = false;
+    let pendingHeroFallbackUrl = '';
+    let lastAutoHeroUrl = '';
 
     function handleConfigHash() {
       const hash = window.location.hash || '';
@@ -2458,8 +2464,15 @@
           <div class="font-mono" style="color: var(--muted);">
             ${originText(m)} · ${m.category || 'Uncategorized'} · ${m.specs?.estimatedPrintTimeDisplay || '—'} · ${m.specs?.filamentWeightGrams || '—'}g
           </div>
-          <div class="flex items-center gap-1.5">
-            <button onclick="promptUploadCustomPhoto('${m.id}')" title="Upload a preview photo for this model" class="vault-btn-ghost px-2.5 py-1 text-xs">
+          <div class="flex items-center gap-1.5 flex-wrap">
+            ${
+              isHttpUrl
+                ? `<button id="drawerHeroBtn_${m.id}" onclick="retryHeroImageInDrawer('${m.id}')" title="Try downloading the hero image from the source page URL" class="vault-btn-ghost px-2.5 py-1 text-xs">
+                     🌐 Hero
+                   </button>`
+                : ''
+            }
+            <button onclick="promptUploadCustomPhoto('${m.id}')" title="Upload a preview photo (or press Ctrl+V to paste a copied image)" class="vault-btn-ghost px-2.5 py-1 text-xs">
               🖼️ Photo
             </button>
             <button onclick="captureCurrentViewerAsThumbnail('${m.id}')" title="Save current 3D mesh view as model thumbnail" class="vault-btn-ghost px-2.5 py-1 text-xs">
@@ -2473,6 +2486,7 @@
             </button>
           </div>
         </div>
+        <div id="drawerHeroStatus" class="hidden text-[11px] px-2.5 py-1.5 rounded" style="background-color: var(--surface-2); color: var(--accent);"></div>
 
         <!-- Collapsible Quick Edit & Delete Box -->
         <div id="editMetaBox" class="hidden p-3.5 rounded-lg space-y-2.5" style="background-color: var(--bg); border: 1px solid var(--border);">
@@ -2917,11 +2931,13 @@
 
       pendingFileRef = file;
       pendingParsedFile = { fileName: file.name, extension: ext, sizeBytes: file.size };
-      pendingThumbnailDataUrl = '';
-      pendingThumbnailBase64 = '';
       const thumbWrap = document.getElementById('droppedThumbPreview');
       const thumbImg = document.getElementById('droppedThumbImg');
-      if (thumbWrap) thumbWrap.classList.add('hidden');
+      if (!pendingThumbnailIsHero) {
+        pendingThumbnailDataUrl = '';
+        pendingThumbnailBase64 = '';
+        if (thumbWrap) thumbWrap.classList.add('hidden');
+      }
       const statusEl = document.getElementById('droppedFileStatus');
       let autoFilledAnySpec = false;
 
@@ -2935,23 +2951,15 @@
         geom.boundingBox.getSize(size);
         const dims = `${size.x.toFixed(1)} × ${size.y.toFixed(1)} × ${size.z.toFixed(1)}`;
         pendingCustomGeometry = geom;
-        const stlThumb = renderGeometryToThumbnailDataUrl(geom);
-        if (stlThumb) {
-          pendingThumbnailDataUrl = stlThumb;
-          pendingThumbnailBase64 = stlThumb.split(',')[1] || '';
+        document.getElementById('formDims').value = dims;
+        if (!pendingThumbnailIsHero) {
+          const snapUrl = renderGeometrySnapshotDataUrl(geom);
+          pendingThumbnailDataUrl = snapUrl;
+          pendingThumbnailBase64 = snapUrl.split(',')[1] || '';
           if (thumbImg && thumbWrap) {
-            thumbImg.src = stlThumb;
+            thumbImg.src = snapUrl;
             thumbWrap.classList.remove('hidden');
           }
-        }
-        document.getElementById('formDims').value = dims;
-        // Automatically render a 3D preview thumbnail for the STL
-        const snapUrl = renderGeometrySnapshotDataUrl(geom);
-        pendingThumbnailDataUrl = snapUrl;
-        pendingThumbnailBase64 = snapUrl.split(',')[1] || '';
-        if (thumbImg && thumbWrap) {
-          thumbImg.src = snapUrl;
-          thumbWrap.classList.remove('hidden');
         }
         autoFilledAnySpec = true;
         statusEl.textContent = `Loaded STL & generated 3D preview: ${file.name} (${dims} mm)`;
@@ -2999,10 +3007,10 @@
             applyDetectedSource('thingiverse');
           }
 
-          // 1. Find embedded plate/model PNG/JPG thumbnail
+          // 1. Find embedded plate/model PNG/JPG thumbnail (fallback if no hero image yet)
           const thumbPath = findBestThumbnailEntryInZip(entries);
 
-          if (thumbPath) {
+          if (thumbPath && !pendingThumbnailIsHero) {
             const rawB64 = await zip.files[thumbPath].async('base64');
             const thumbMime = /\.jpe?g$/i.test(thumbPath)
               ? 'image/jpeg'
@@ -3186,6 +3194,76 @@
         if (sel.value === 'personal') sel.value = 'other';
       }
       toggleSourceFields();
+    }
+
+    function applyPendingHeroImagePreview(srcUrl, isDataUrl = false) {
+      const thumbWrap = document.getElementById('droppedThumbPreview');
+      const thumbImg = document.getElementById('droppedThumbImg');
+      if (isDataUrl) {
+        pendingThumbnailDataUrl = srcUrl;
+        pendingThumbnailBase64 = srcUrl.split(',')[1] || '';
+      } else {
+        pendingHeroFallbackUrl = srcUrl;
+      }
+      pendingThumbnailIsHero = true;
+      if (thumbImg && thumbWrap) {
+        thumbImg.src = srcUrl;
+        thumbWrap.classList.remove('hidden');
+      }
+    }
+
+    async function fetchPendingHeroImageFromUrl(pageUrl, directImageUrl = '') {
+      const cleanUrl = (pageUrl || '').trim();
+      const cleanImg = (directImageUrl || '').trim();
+      if (!cleanUrl && !cleanImg) return false;
+      if (cleanImg) {
+        // Show immediately even before/without Apps Script proxy
+        applyPendingHeroImagePreview(cleanImg, false);
+      }
+      if (!cloudConfig.gasUrl) return Boolean(cleanImg);
+      try {
+        const res = await fetch(cloudConfig.gasUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({
+            action: 'scrapeThumbnail',
+            secret: cloudConfig.apiSecret || '',
+            url: cleanUrl,
+            imageUrl: cleanImg
+          })
+        });
+        const data = await res.json();
+        if (data.ok && (data.base64 || data.imageUrl)) {
+          if (data.base64) {
+            const rawUrl = `data:${data.mimeType || 'image/png'};base64,${data.base64}`;
+            const compact = await resizeDataUrl(rawUrl, 360);
+            applyPendingHeroImagePreview(compact, true);
+          } else if (data.imageUrl) {
+            applyPendingHeroImagePreview(data.imageUrl, false);
+          }
+          if (data.title && !document.getElementById('formTitle')?.value.trim()) {
+            document.getElementById('formTitle').value = data.title;
+          }
+          if (data.author && !document.getElementById('formAuthor')?.value.trim()) {
+            document.getElementById('formAuthor').value = data.author;
+          }
+          const statusEl = document.getElementById('droppedFileStatus');
+          if (statusEl) {
+            statusEl.textContent = 'Hero image loaded from source page! Drop STL/3MF files or tap Save Model.';
+          }
+          return true;
+        }
+      } catch (e) {
+        console.warn('Hero image auto-fetch skipped:', e);
+      }
+      return Boolean(cleanImg);
+    }
+
+    function maybeAutoFetchHeroForFormUrl() {
+      const url = (document.getElementById('formUrl')?.value || '').trim();
+      if (!/^https?:\/\//i.test(url) || url === lastAutoHeroUrl) return;
+      lastAutoHeroUrl = url;
+      fetchPendingHeroImageFromUrl(url);
     }
 
     function fileToBase64(blob) {
@@ -3457,6 +3535,7 @@
         ingestionState: initialOriginalFile ? 'complete' : 'needs_files',
         customGeometry: pendingCustomGeometry || null,
         thumbnailDataUrl: pendingThumbnailDataUrl || '',
+        storage: pendingHeroFallbackUrl ? { thumbnailFallbackUrl: pendingHeroFallbackUrl } : undefined,
         createdAt: new Date().toISOString(),
         source: {
           isPersonalDesign: isP,
@@ -3524,6 +3603,9 @@
       pendingCustomGeometry = null;
       pendingThumbnailDataUrl = '';
       pendingThumbnailBase64 = '';
+      pendingThumbnailIsHero = false;
+      pendingHeroFallbackUrl = '';
+      lastAutoHeroUrl = '';
 
       const fileInput = document.getElementById('fileInput');
       if (fileInput) fileInput.value = '';
@@ -3997,6 +4079,174 @@
       };
       reader.readAsDataURL(file);
     }
+
+    function setDrawerHeroStatus(msg, isWarning = false) {
+      const el = document.getElementById('drawerHeroStatus');
+      if (!el) return;
+      if (!msg) {
+        el.classList.add('hidden');
+        return;
+      }
+      el.textContent = msg;
+      el.style.color = isWarning ? 'var(--brass)' : 'var(--accent)';
+      el.classList.remove('hidden');
+    }
+
+    async function retryHeroImageInDrawer(id) {
+      const m = models.find((x) => x.id === id);
+      if (!m) return;
+      const url = (m.source?.url || '').trim();
+      if (!/^https?:\/\//i.test(url)) {
+        setDrawerHeroStatus('No HTTP/HTTPS Source URL on this model.', true);
+        return;
+      }
+      if (!cloudConfig.gasUrl) {
+        setDrawerHeroStatus('Connect your Google Apps Script URL in Setup first, or press Ctrl+V to paste a copied image.', true);
+        return;
+      }
+      const btn = document.getElementById(`drawerHeroBtn_${id}`);
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = '🌐 Fetching...';
+      }
+      setDrawerHeroStatus(`Fetching hero image from ${url}...`);
+      try {
+        const res = await fetch(cloudConfig.gasUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({
+            action: 'scrapeThumbnail',
+            secret: cloudConfig.apiSecret || '',
+            url
+          })
+        });
+        const data = await res.json();
+        if (data.ok && (data.base64 || data.imageUrl)) {
+          let newPicUrl = '';
+          if (data.base64) {
+            const rawUrl = `data:${data.mimeType || 'image/png'};base64,${data.base64}`;
+            newPicUrl = await resizeDataUrl(rawUrl, 360);
+            m.thumbnailDataUrl = newPicUrl;
+          } else {
+            m.storage = m.storage || {};
+            m.storage.thumbnailFallbackUrl = data.imageUrl;
+            newPicUrl = data.imageUrl;
+          }
+          delete m.thumbnailIsPlaceholder;
+          saveModels();
+          syncModelToFirebase(m);
+          if (activeDrawerModelId === id && newPicUrl) {
+            drawerPhotoUrl = newPicUrl;
+            setDrawerViewerStatus('');
+            setDrawerViewerMode('photo');
+          }
+          setDrawerHeroStatus('Hero image downloaded from source page!');
+        } else {
+          setDrawerHeroStatus(
+            `Could not download hero image (${data.error || 'blocked by site'}). Right-click the hero image on the site → Copy Image → press Ctrl+V here, or click 🖼️ Photo.`,
+            true
+          );
+        }
+      } catch (err) {
+        setDrawerHeroStatus(`Hero image fetch failed (${err.message}). Press Ctrl+V to paste a copied image or click 🖼️ Photo.`, true);
+      } finally {
+        const btnAfter = document.getElementById(`drawerHeroBtn_${id}`);
+        if (btnAfter) {
+          btnAfter.disabled = false;
+          btnAfter.textContent = '🌐 Hero';
+        }
+      }
+    }
+
+    async function batchFetchHeroImages() {
+      if (!cloudConfig.gasUrl) {
+        showQaStatus('Connect your Google Apps Script URL in Setup to fetch hero images from source pages.');
+        return;
+      }
+      const targets = models.filter((m) => /^https?:\/\//i.test((m.source?.url || '').trim()));
+      if (!targets.length) {
+        showQaStatus('No models with HTTP/HTTPS source URLs found.');
+        return;
+      }
+      let updated = 0;
+      let skipped = 0;
+      for (let i = 0; i < targets.length; i++) {
+        const m = targets[i];
+        showQaStatus(`Fetching hero image ${i + 1}/${targets.length}: "${m.title}"...`);
+        try {
+          const res = await fetch(cloudConfig.gasUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+            body: JSON.stringify({
+              action: 'scrapeThumbnail',
+              secret: cloudConfig.apiSecret || '',
+              url: m.source.url.trim()
+            })
+          });
+          const data = await res.json();
+          if (data.ok && (data.base64 || data.imageUrl)) {
+            if (data.base64) {
+              const rawUrl = `data:${data.mimeType || 'image/png'};base64,${data.base64}`;
+              m.thumbnailDataUrl = await resizeDataUrl(rawUrl, 360);
+            } else {
+              m.storage = m.storage || {};
+              m.storage.thumbnailFallbackUrl = data.imageUrl;
+            }
+            delete m.thumbnailIsPlaceholder;
+            syncModelToFirebase(m);
+            updated++;
+          } else {
+            skipped++;
+          }
+        } catch (e) {
+          skipped++;
+        }
+      }
+      saveModels();
+      showQaStatus(`Done! Downloaded hero images for ${updated} of ${targets.length} model(s)` + (skipped ? ` (${skipped} blocked/unavailable; existing previews kept).` : '.'));
+    }
+
+    // Support Ctrl+V / Cmd+V pasting a copied hero image into the open Model Drawer or + Add tab
+    window.addEventListener('paste', (e) => {
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      const imgItem = Array.from(items).find((it) => it.type && it.type.startsWith('image/'));
+      if (!imgItem) return;
+
+      const isDrawerOpen = Boolean(activeDrawerModelId);
+      const isIngestTab = currentTab === 'ingest';
+      if (!isDrawerOpen && !isIngestTab) return;
+
+      const blob = imgItem.getAsFile();
+      if (!blob) return;
+      e.preventDefault();
+
+      const reader = new FileReader();
+      reader.onload = async () => {
+        try {
+          const compact = await resizeDataUrl(String(reader.result || ''), 360);
+          if (isDrawerOpen) {
+            const m = models.find((x) => x.id === activeDrawerModelId);
+            if (!m) return;
+            m.thumbnailDataUrl = compact;
+            delete m.thumbnailIsPlaceholder;
+            drawerPhotoUrl = compact;
+            saveModels();
+            syncModelToFirebase(m);
+            setDrawerViewerStatus('');
+            setDrawerViewerMode('photo');
+            setDrawerHeroStatus('Pasted hero image saved!');
+          } else if (isIngestTab) {
+            applyPendingHeroImagePreview(compact, true);
+            const statusEl = document.getElementById('droppedFileStatus');
+            if (statusEl) statusEl.textContent = 'Pasted hero image ready! Tap Save Model when done.';
+          }
+        } catch (err) {
+          if (isDrawerOpen) setDrawerHeroStatus(`Could not paste image: ${err.message}`, true);
+        }
+      };
+      reader.readAsDataURL(blob);
+    });
 
     function batchAutoCategorizeModels() {
       let count = 0;
@@ -5089,7 +5339,7 @@
       const link = document.getElementById('bookmarkletLink');
       if (!link) return;
       const appUrl = window.location.origin + window.location.pathname;
-      const code = `javascript:(function(){var t=document.querySelector('meta[property="og:title"]')?.content||document.title;var a=document.querySelector('meta[name="author"]')?.content||'';var u=location.href;window.open('${appUrl}?ingest=1&title='+encodeURIComponent(t)+'&url='+encodeURIComponent(u)+'&author='+encodeURIComponent(a),'_blank');})();`;
+      const code = `javascript:(function(){var q=function(s){return document.querySelector(s)?.content||'';};var t=q('meta[property="og:title"]')||document.title;var a=q('meta[name="author"]');var i=q('meta[property="og:image:secure_url"]')||q('meta[property="og:image"]')||q('meta[name="twitter:image"]');if(!i){var best=null,area=0;document.querySelectorAll('img').forEach(function(el){var w=el.naturalWidth||el.width||0,h=el.naturalHeight||el.height||0;if(w*h>area&&el.src&&/^https?:/i.test(el.src)){area=w*h;best=el.src;}});i=best||'';}var u=location.href;window.open('${appUrl}?ingest=1&title='+encodeURIComponent(t)+'&url='+encodeURIComponent(u)+'&author='+encodeURIComponent(a)+(i?'&image='+encodeURIComponent(i):''),'_blank');})();`;
       link.setAttribute('href', code);
     }
 
@@ -5109,6 +5359,7 @@
       const cleanedShareTextTitle = shareText.replace(/https?:\/\/[^\s]+/gi, '').trim();
       const title = (params.get('title') || shareTitle || cleanedShareTextTitle).trim();
       const author = (params.get('author') || '').trim();
+      const imageParam = (params.get('image') || '').trim();
 
       switchTab('ingest');
       if (title) {
@@ -5122,11 +5373,14 @@
           sourceSel.value = 'other';
         }
         toggleSourceFields();
+        lastAutoHeroUrl = url;
+        fetchPendingHeroImageFromUrl(url, imageParam);
       } else if (isShareTarget || isBookmarklet) {
         if (sourceSel && sourceSel.value === 'personal') {
           sourceSel.value = 'other';
         }
         toggleSourceFields();
+        if (imageParam) fetchPendingHeroImageFromUrl('', imageParam);
       }
       if (author) document.getElementById('formAuthor').value = author;
 
