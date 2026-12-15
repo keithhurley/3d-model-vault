@@ -231,7 +231,11 @@
           <option value="makerworld">MakerWorld</option>
           <option value="printables">Printables</option>
           <option value="thingiverse">Thingiverse</option>
-          <option value="creality">Creality Print</option>
+          <option value="thangs">Thangs</option>
+          <option value="cults3d">Cults3D</option>
+          <option value="grabcad">GrabCAD Library</option>
+          <option value="creality">Creality Cloud / Print</option>
+          <option value="mcmaster">McMaster-Carr</option>
           <option value="other">Other</option>
         </select>
         <select id="filterStatus" onchange="renderAll()" class="vault-input px-3 py-2 text-xs">
@@ -328,7 +332,11 @@
               <option value="makerworld">MakerWorld</option>
               <option value="printables">Printables</option>
               <option value="thingiverse">Thingiverse</option>
-              <option value="creality">Creality Print</option>
+              <option value="thangs">Thangs</option>
+              <option value="cults3d">Cults3D</option>
+              <option value="grabcad">GrabCAD Library</option>
+              <option value="creality">Creality Cloud / Print</option>
+              <option value="mcmaster">McMaster-Carr</option>
               <option value="other">Other</option>
             </select>
           </div>
@@ -638,15 +646,33 @@
 
   <script>
     const EXTERNAL_REPOSITORIES = [
-      { name: 'MakerWorld', url: 'https://makerworld.com/en', formats: '3MF · STL', description: 'Pre-sliced print profiles, verified makes, and hardware kits.' },
-      { name: 'Printables', url: 'https://www.printables.com/model', formats: 'STL · 3MF · STEP', description: 'Functional engineering models and community print logs.' },
-      { name: 'Thingiverse', url: 'https://www.thingiverse.com/', formats: 'STL · SCAD', description: 'Open-source 3D printable utilities and parametric remixes.' },
-      { name: 'Thangs', url: 'https://thangs.com/', formats: 'Multi-Site Index', description: 'Geometric 3D search across major repositories.' },
-      { name: 'Cults3D', url: 'https://cults3d.com/en', formats: 'STL · OBJ', description: 'Independent designer marketplace for props and miniatures.' },
-      { name: 'GrabCAD Library', url: 'https://grabcad.com/library', formats: 'STEP · F3D', description: 'Mechanical CAD parts, motors, and hardware references.' },
-      { name: 'Creality Cloud', url: 'https://www.crealitycloud.com/model', formats: 'STL · 3MF', description: 'Community library with printable models and pre-sliced profiles.' },
-      { name: 'McMaster-Carr', url: 'https://www.mcmaster.com/', formats: 'STEP · STL', description: 'Industrial hardware, fasteners, bearings, and heat-set insert CAD models.' }
+      { id: 'makerworld', name: 'MakerWorld', hosts: ['makerworld.com', 'makerworld'], url: 'https://makerworld.com/en', formats: '3MF · STL', description: 'Pre-sliced print profiles, verified makes, and hardware kits.' },
+      { id: 'printables', name: 'Printables', hosts: ['printables.com', 'printables'], url: 'https://www.printables.com/model', formats: 'STL · 3MF · STEP', description: 'Functional engineering models and community print logs.' },
+      { id: 'thingiverse', name: 'Thingiverse', hosts: ['thingiverse.com', 'thingiverse'], url: 'https://www.thingiverse.com/', formats: 'STL · SCAD', description: 'Open-source 3D printable utilities and parametric remixes.' },
+      { id: 'thangs', name: 'Thangs', hosts: ['thangs.com', 'thangs'], url: 'https://thangs.com/', formats: 'Multi-Site Index', description: 'Geometric 3D search across major repositories.' },
+      { id: 'cults3d', name: 'Cults3D', hosts: ['cults3d.com', 'cults3d'], url: 'https://cults3d.com/en', formats: 'STL · OBJ', description: 'Independent designer marketplace for props and miniatures.' },
+      { id: 'grabcad', name: 'GrabCAD Library', hosts: ['grabcad.com', 'grabcad'], url: 'https://grabcad.com/library', formats: 'STEP · F3D', description: 'Mechanical CAD parts, motors, and hardware references.' },
+      { id: 'creality', name: 'Creality Cloud / Print', hosts: ['crealitycloud.com', 'creality.com', 'creality'], url: 'https://www.crealitycloud.com/model', formats: 'STL · 3MF', description: 'Community library with printable models and pre-sliced profiles.' },
+      { id: 'mcmaster', name: 'McMaster-Carr', hosts: ['mcmaster.com', 'mcmaster'], url: 'https://www.mcmaster.com/', formats: 'STEP · STL', description: 'Industrial hardware, fasteners, bearings, and heat-set insert CAD models.' }
     ];
+
+    function getSourceDisplayName(sourceType) {
+      if (sourceType === 'personal') return 'Personal CAD';
+      const repo = EXTERNAL_REPOSITORIES.find((r) => r.id === sourceType);
+      if (repo) return repo.name;
+      return sourceType === 'other' ? 'Other' : (sourceType || 'Other');
+    }
+
+    function matchSourceTypeFromString(text, allowLooseKeyword = false) {
+      const lower = String(text || '').toLowerCase();
+      if (!lower) return '';
+      for (const repo of EXTERNAL_REPOSITORIES) {
+        const patterns = allowLooseKeyword ? repo.hosts : repo.hosts.filter((h) => h.includes('.'));
+        if (patterns.some((p) => lower.includes(p))) return repo.id;
+      }
+      if (allowLooseKeyword && /^thing[_-]\d+/i.test(lower)) return 'thingiverse';
+      return '';
+    }
 
     const STORAGE_KEY = '3d_model_vault_v2';
     const THEME_KEY = '3d_model_vault_theme';
@@ -2407,12 +2433,7 @@
 
     function prefillIngestFromSource(repoName) {
       const sel = document.getElementById('formSourceType');
-      const l = repoName.toLowerCase();
-      if (l.includes('makerworld')) sel.value = 'makerworld';
-      else if (l.includes('printables')) sel.value = 'printables';
-      else if (l.includes('thingiverse')) sel.value = 'thingiverse';
-      else if (l.includes('creality')) sel.value = 'creality';
-      else sel.value = 'other';
+      sel.value = matchSourceTypeFromString(repoName, true) || 'other';
       toggleSourceFields();
       switchTab('ingest');
     }
@@ -3146,26 +3167,22 @@
 
     function detectSourceFromText(text) {
       if (!text) return { sourceType: '', url: '' };
-      const lower = text.toLowerCase();
       const urlMatch = text.match(/https?:\/\/[^\s"'<>]+/i);
       const url = urlMatch ? urlMatch[0] : '';
-      if (lower.includes('makerworld.com') || lower.includes('makerworld')) return { sourceType: 'makerworld', url };
-      if (lower.includes('printables.com') || lower.includes('printables')) return { sourceType: 'printables', url };
-      if (lower.includes('thingiverse.com') || lower.includes('thingiverse') || /^thing[_-]\d+/i.test(lower)) return { sourceType: 'thingiverse', url };
-      if (lower.includes('crealitycloud.com') || lower.includes('creality.com') || lower.includes('creality')) return { sourceType: 'creality', url };
-      if (lower.includes('cults3d.com') || lower.includes('thangs.com') || /^https?:\/\//i.test(url)) return { sourceType: 'other', url };
+      const matched = matchSourceTypeFromString(url || text, true);
+      if (matched) return { sourceType: matched, url };
+      if (/^https?:\/\//i.test(url)) return { sourceType: 'other', url };
       return { sourceType: '', url: '' };
     }
 
     function autoDetectSourceFromUrl() {
-      const url = (document.getElementById('formUrl')?.value || '').trim().toLowerCase();
+      const url = (document.getElementById('formUrl')?.value || '').trim();
       const sel = document.getElementById('formSourceType');
       if (!sel) return;
-      if (url.includes('makerworld.com')) sel.value = 'makerworld';
-      else if (url.includes('printables.com')) sel.value = 'printables';
-      else if (url.includes('thingiverse.com')) sel.value = 'thingiverse';
-      else if (url.includes('crealitycloud.com') || url.includes('creality.com')) sel.value = 'creality';
-      else if (/^https?:\/\//i.test(url)) {
+      const matched = matchSourceTypeFromString(url, false);
+      if (matched) {
+        sel.value = matched;
+      } else if (/^https?:\/\//i.test(url)) {
         if (sel.value === 'personal') sel.value = 'other';
       }
       toggleSourceFields();
@@ -3443,7 +3460,7 @@
         createdAt: new Date().toISOString(),
         source: {
           isPersonalDesign: isP,
-          siteName: isP ? 'Personal CAD' : ({ makerworld: 'MakerWorld', printables: 'Printables', thingiverse: 'Thingiverse', creality: 'Creality Print', other: 'External' }[st] || st),
+          siteName: isP ? 'Personal CAD' : getSourceDisplayName(st),
           url: isP ? (personalRef || `local://${cadTool.toLowerCase().replace(/\s+/g, '-')}/${title.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${designVersion}`) : extUrl,
           author: isP ? 'Keith' : (document.getElementById('formAuthor').value.trim() || 'Designer'),
           cadTool: isP ? cadTool : null,
@@ -4003,10 +4020,11 @@
       if (!val) return;
       m.source = m.source || {};
       m.source.url = val;
-      if (/makerworld\.com/i.test(val)) { m.sourceType = 'makerworld'; m.source.siteName = 'MakerWorld'; }
-      else if (/printables\.com/i.test(val)) { m.sourceType = 'printables'; m.source.siteName = 'Printables'; }
-      else if (/thingiverse\.com/i.test(val)) { m.sourceType = 'thingiverse'; m.source.siteName = 'Thingiverse'; }
-      else if (/crealitycloud\.com|creality\.com/i.test(val)) { m.sourceType = 'creality'; m.source.siteName = 'Creality Print'; }
+      const matchedSource = matchSourceTypeFromString(val, false);
+      if (matchedSource) {
+        m.sourceType = matchedSource;
+        m.source.siteName = getSourceDisplayName(matchedSource);
+      }
       saveModels();
       syncModelToFirebase(m);
       showQaStatus(`Updated source reference for "${m.title}".`);

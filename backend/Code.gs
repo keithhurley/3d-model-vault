@@ -697,9 +697,11 @@ function detectSourceType_(url) {
   if (u.includes('makerworld.com')) return 'makerworld';
   if (u.includes('printables.com')) return 'printables';
   if (u.includes('thingiverse.com')) return 'thingiverse';
-  if (u.includes('crealitycloud.com') || u.includes('creality.com')) return 'creality';
-  if (u.includes('cults3d.com')) return 'cults3d';
   if (u.includes('thangs.com')) return 'thangs';
+  if (u.includes('cults3d.com')) return 'cults3d';
+  if (u.includes('grabcad.com')) return 'grabcad';
+  if (u.includes('crealitycloud.com') || u.includes('creality.com')) return 'creality';
+  if (u.includes('mcmaster.com')) return 'mcmaster';
   return 'other';
 }
 
