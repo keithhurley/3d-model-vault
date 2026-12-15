@@ -8,6 +8,11 @@
  *   VAULT_ROOT_FOLDER      Optional root folder name (default: "3D Model Vault")
  *   API_SECRET             Optional shared secret token checked against payload.secret or ?secret=
  *   TELEGRAM_BOT_TOKEN     Optional Telegram Bot token if using Telegram ingestion
+ *   FIREBASE_DB_SECRET     Optional fallback if Apps Script runs under a different Google account than Firebase
+ *
+ * Firebase Auth:
+ *   Uses Apps Script's built-in Google OAuth token (ScriptApp.getOAuthToken()) with the
+ *   scopes in backend/appsscript.json — no password or API key needed in Script Properties.
  */
 
 const DEFAULT_ROOT_FOLDER = '3D Model Vault';
@@ -32,6 +37,8 @@ function doGet(e) {
         ok: true,
         service: '3D Model Vault Apps Script API',
         firebaseConfigured: Boolean(props.firebaseDbUrl),
+        firebaseAuthConfigured: Boolean(props.firebaseDbUrl),
+        firebaseAuthMode: props.firebaseDbSecret ? 'db_secret' : 'google_oauth',
         rootFolder: props.rootFolderName,
         timestamp: new Date().toISOString()
       });
@@ -612,16 +619,28 @@ function writeFirebaseModel_(model) {
   const cfg = getConfig_();
   if (!cfg.firebaseDbUrl) return;
   const baseUrl = cfg.firebaseDbUrl.replace(/\/+$/, '');
-  const endpoint = `${baseUrl}/models/${encodeURIComponent(model.id)}.json`;
+  const path = `${baseUrl}/models/${encodeURIComponent(model.id)}.json`;
 
-  withBackoff_(() =>
-    UrlFetchApp.fetch(endpoint, {
-      method: 'put',
-      contentType: 'application/json',
-      payload: JSON.stringify(model),
-      muteHttpExceptions: true
-    })
-  );
+  const options = {
+    method: 'put',
+    contentType: 'application/json',
+    payload: JSON.stringify(model),
+    muteHttpExceptions: true
+  };
+
+  let endpoint = path;
+  if (cfg.firebaseDbSecret) {
+    endpoint = `${path}?auth=${encodeURIComponent(cfg.firebaseDbSecret)}`;
+  } else {
+    options.headers = {
+      Authorization: 'Bearer ' + ScriptApp.getOAuthToken()
+    };
+  }
+
+  const res = withBackoff_(() => UrlFetchApp.fetch(endpoint, options));
+  if (res && res.getResponseCode && res.getResponseCode() >= 400) {
+    throw new Error('Firebase write failed (' + res.getResponseCode() + '): ' + res.getContentText());
+  }
 }
 
 // ============================================================================
@@ -713,6 +732,7 @@ function getConfig_() {
   const props = PropertiesService.getScriptProperties();
   return {
     firebaseDbUrl: props.getProperty('FIREBASE_DB_URL') || '',
+    firebaseDbSecret: props.getProperty('FIREBASE_DB_SECRET') || '',
     rootFolderName: props.getProperty('VAULT_ROOT_FOLDER') || DEFAULT_ROOT_FOLDER,
     apiSecret: props.getProperty('API_SECRET') || ''
   };

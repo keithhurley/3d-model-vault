@@ -11,6 +11,8 @@
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script>
   <style>
     :root,
     html[data-theme="workshop"] {
@@ -484,6 +486,36 @@
             <label class="block text-xs font-medium mb-1" style="color: var(--muted);">Firebase Realtime Database URL</label>
             <input id="cfgFirebaseUrl" type="url" placeholder="https://your-project-default-rtdb.firebaseio.com" class="vault-input w-full px-3 py-2 text-xs font-mono" />
           </div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label class="block text-xs font-medium mb-1" style="color: var(--muted);">Firebase Web API Key</label>
+              <input id="cfgFirebaseApiKey" type="text" placeholder="AIzaSy... (Project Settings → General)" class="vault-input w-full px-3 py-2 text-xs font-mono" />
+            </div>
+            <div>
+              <label class="block text-xs font-medium mb-1" style="color: var(--muted);">Firebase Auth Domain (optional)</label>
+              <input id="cfgFirebaseAuthDomain" type="text" placeholder="Auto-detected (your-project.firebaseapp.com)" class="vault-input w-full px-3 py-2 text-xs font-mono" />
+            </div>
+          </div>
+          <div class="p-3 rounded-lg space-y-2.5" style="background-color: var(--surface-2); border: 1px solid var(--border);">
+            <div class="flex items-center justify-between gap-2 flex-wrap">
+              <div>
+                <div class="text-xs font-semibold">Firebase Authentication (Google Sign-In)</div>
+                <div id="firebaseAuthStatus" class="text-[11px] font-mono mt-0.5" style="color: var(--muted);">Not signed in</div>
+              </div>
+              <div class="flex items-center gap-2">
+                <button id="firebaseSignInBtn" type="button" onclick="signInWithGoogleFirebase()" class="vault-btn-primary px-3 py-1.5 text-xs flex items-center gap-1.5">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M21.35 11.1h-9.18v2.98h5.27c-.23 1.24-.93 2.29-1.98 3v2.49h3.2c1.87-1.72 2.95-4.26 2.95-7.27 0-.42-.04-.82-.26-1.2z"/><path d="M12.17 22c2.68 0 4.93-.89 6.57-2.43l-3.2-2.49c-.89.6-2.03.95-3.37.95-2.59 0-4.79-1.75-5.57-4.1H3.29v2.57C4.92 19.76 8.28 22 12.17 22z"/><path d="M6.6 13.93A5.86 5.86 0 0 1 6.29 12c0-.67.12-1.32.31-1.93V7.5H3.29A9.97 9.97 0 0 0 2.17 12c0 1.61.39 3.14 1.12 4.5l3.31-2.57z"/><path d="M12.17 5.97c1.46 0 2.77.5 3.8 1.49l2.85-2.85C17.09 2.99 14.84 2 12.17 2 8.28 2 4.92 4.24 3.29 7.5l3.31 2.57c.78-2.35 2.98-4.1 5.57-4.1z"/></svg>
+                  <span>Sign in with Google</span>
+                </button>
+                <button id="firebaseSignOutBtn" type="button" onclick="signOutFirebase()" class="hidden vault-btn-ghost px-2.5 py-1 text-[11px] text-rose-400">
+                  Sign Out
+                </button>
+              </div>
+            </div>
+            <p class="text-[11px]" style="color: var(--muted);">
+              Sign in once per device with your Google account; sessions stay active and refresh automatically.
+            </p>
+          </div>
           <div>
             <label class="block text-xs font-medium mb-1" style="color: var(--muted);">Google Apps Script Web App URL</label>
             <input id="cfgGasUrl" type="url" placeholder="https://script.google.com/macros/s/AKfycb.../exec" class="vault-input w-full px-3 py-2 text-xs font-mono" />
@@ -848,7 +880,12 @@
     ];
 
     const CONFIG_KEY = '3d_model_vault_cloud_config';
-    let cloudConfig = { firebaseUrl: '', gasUrl: '', apiSecret: '' };
+    let cloudConfig = { firebaseUrl: '', firebaseApiKey: '', firebaseAuthDomain: '', gasUrl: '', apiSecret: '' };
+    let firebaseUser = null;
+    let firebaseAuthInstance = null;
+    let firebaseAuthConfigKey = '';
+    let firebaseAuthReadyPromise = Promise.resolve();
+    let firebaseAuthUnsubscribe = null;
     let models = [];
     let discoveredLocalOrphans = [];
     let discoveredDriveOrphans = [];
@@ -890,6 +927,8 @@
         if (parsed && typeof parsed === 'object') {
           cloudConfig = {
             firebaseUrl: (parsed.firebaseUrl || '').replace(/\/+$/, ''),
+            firebaseApiKey: (parsed.firebaseApiKey || '').trim(),
+            firebaseAuthDomain: (parsed.firebaseAuthDomain || '').trim(),
             gasUrl: parsed.gasUrl || '',
             apiSecret: parsed.apiSecret || ''
           };
@@ -908,7 +947,7 @@
           const msgEl = document.getElementById('cloudStatusMsg');
           if (msgEl) {
             msgEl.textContent = savedToStorage
-              ? 'Device settings loaded from setup link.'
+              ? 'Device settings loaded from setup link. Click Sign in with Google below to connect.'
               : 'Device settings loaded for this session (storage restricted on this browser/file).';
             msgEl.classList.remove('hidden');
           }
@@ -925,6 +964,8 @@
 
     async function copyDeviceSetupLink() {
       const fb = (document.getElementById('cfgFirebaseUrl')?.value || cloudConfig.firebaseUrl || '').trim().replace(/\/+$/, '');
+      const fbKey = (document.getElementById('cfgFirebaseApiKey')?.value || cloudConfig.firebaseApiKey || '').trim();
+      const fbDomain = (document.getElementById('cfgFirebaseAuthDomain')?.value || cloudConfig.firebaseAuthDomain || '').trim();
       const gas = (document.getElementById('cfgGasUrl')?.value || cloudConfig.gasUrl || '').trim();
       const sec = (document.getElementById('cfgApiSecret')?.value || cloudConfig.apiSecret || '').trim();
       const msgEl = document.getElementById('cloudStatusMsg');
@@ -933,7 +974,13 @@
         msgEl.classList.remove('hidden');
         return;
       }
-      const payload = JSON.stringify({ firebaseUrl: fb, gasUrl: gas, apiSecret: sec });
+      const payload = JSON.stringify({
+        firebaseUrl: fb,
+        firebaseApiKey: fbKey,
+        firebaseAuthDomain: fbDomain,
+        gasUrl: gas,
+        apiSecret: sec
+      });
       const b64 = btoa(unescape(encodeURIComponent(payload)));
       const isLocalFile = window.location.protocol === 'file:' || window.location.protocol === 'content:' || window.location.origin === 'null';
       const baseUrl = isLocalFile
@@ -951,11 +998,280 @@
         msgEl.textContent = (copied ? 'Copied local file link — ' : '') +
           'Note: You are viewing a local file (file://), so this link will not open on a phone. Open your hosted app URL (e.g. GitHub Pages) to generate a cross-device link, or append #cfg=' + b64 + ' to your hosted URL.';
       } else if (copied) {
-        msgEl.textContent = 'Copied! Open this exact URL on your phone and bookmark it to auto-configure in 1 click.';
+        msgEl.textContent = 'Copied! Open this exact URL on your phone, then tap Sign in with Google once.';
       } else {
         msgEl.textContent = 'Copy this Setup URL: ' + url;
       }
       msgEl.classList.remove('hidden');
+    }
+
+    function resolveFirebaseAuthDomain(explicitDomain, firebaseUrl) {
+      const cleaned = (explicitDomain || '').trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+      if (cleaned) return cleaned;
+      if (!firebaseUrl) return '';
+      try {
+        const host = new URL(firebaseUrl).hostname;
+        const firstLabel = host.split('.')[0] || '';
+        const projectId = firstLabel.replace(/-default-rtdb$/i, '');
+        return projectId ? `${projectId}.firebaseapp.com` : '';
+      } catch (e) {
+        return '';
+      }
+    }
+
+    function isFirebaseSignedIn() {
+      return Boolean(firebaseUser);
+    }
+
+    function updateFirebaseAuthUI() {
+      const statusEl = document.getElementById('firebaseAuthStatus');
+      const signInBtn = document.getElementById('firebaseSignInBtn');
+      const signOutBtn = document.getElementById('firebaseSignOutBtn');
+      if (!statusEl) return;
+
+      if (firebaseUser) {
+        statusEl.textContent = `Signed in as ${firebaseUser.email || firebaseUser.displayName || 'Google user'}`;
+        statusEl.style.color = 'var(--accent)';
+        if (signInBtn) signInBtn.classList.add('hidden');
+        if (signOutBtn) signOutBtn.classList.remove('hidden');
+      } else {
+        statusEl.textContent = cloudConfig.firebaseApiKey
+          ? 'Not signed in — click Sign in with Google'
+          : 'Not signed in (add Firebase Web API Key above first)';
+        statusEl.style.color = cloudConfig.firebaseApiKey ? 'var(--brass)' : 'var(--muted)';
+        if (signInBtn) signInBtn.classList.remove('hidden');
+        if (signOutBtn) signOutBtn.classList.add('hidden');
+      }
+    }
+
+    function initFirebaseAuthSdk() {
+      const apiKey = (cloudConfig.firebaseApiKey || '').trim();
+      const authDomain = resolveFirebaseAuthDomain(cloudConfig.firebaseAuthDomain, cloudConfig.firebaseUrl);
+      const configKey = `${apiKey}|${authDomain}`;
+
+      if (!apiKey || !authDomain || typeof firebase === 'undefined') {
+        firebaseAuthInstance = null;
+        firebaseAuthConfigKey = '';
+        firebaseUser = null;
+        firebaseAuthReadyPromise = Promise.resolve();
+        updateFirebaseAuthUI();
+        updateCloudBadge();
+        return null;
+      }
+
+      if (firebaseAuthInstance && firebaseAuthConfigKey === configKey) {
+        return firebaseAuthInstance;
+      }
+
+      if (firebaseAuthUnsubscribe) {
+        try { firebaseAuthUnsubscribe(); } catch (e) {}
+        firebaseAuthUnsubscribe = null;
+      }
+
+      try {
+        const existing = firebase.apps.find((a) => a.name === 'vault');
+        let app;
+        if (existing && firebaseAuthConfigKey === configKey) {
+          app = existing;
+        } else {
+          const appName = 'vault_' + Date.now();
+          app = firebase.initializeApp(
+            {
+              apiKey,
+              authDomain,
+              databaseURL: cloudConfig.firebaseUrl || undefined
+            },
+            appName
+          );
+        }
+
+        const auth = app.auth();
+        firebaseAuthInstance = auth;
+        firebaseAuthConfigKey = configKey;
+
+        let resolveReady;
+        let resolved = false;
+        firebaseAuthReadyPromise = new Promise((resolve) => {
+          resolveReady = resolve;
+          setTimeout(() => {
+            if (!resolved) {
+              resolved = true;
+              resolve();
+            }
+          }, 4000);
+        });
+
+        firebaseAuthUnsubscribe = auth.onAuthStateChanged((user) => {
+          const wasSignedIn = Boolean(firebaseUser);
+          firebaseUser = user || null;
+          updateFirebaseAuthUI();
+          updateCloudBadge();
+          if (!resolved) {
+            resolved = true;
+            resolveReady();
+          } else if (user && !wasSignedIn && cloudConfig.firebaseUrl) {
+            fetchModelsFromFirebase();
+          }
+        });
+
+        // Handle redirect result if returning from mobile Google Sign-In redirect
+        auth.getRedirectResult().catch((err) => {
+          if (err && err.message) {
+            const msgEl = document.getElementById('cloudStatusMsg');
+            if (msgEl) {
+              msgEl.textContent = `Google sign-in error: ${err.message}`;
+              msgEl.classList.remove('hidden');
+            }
+          }
+        });
+
+        return auth;
+      } catch (e) {
+        console.warn('Firebase Auth SDK init failed:', e);
+        firebaseAuthReadyPromise = Promise.resolve();
+        return null;
+      }
+    }
+
+    async function signInWithGoogleFirebase() {
+      const fbUrl = (document.getElementById('cfgFirebaseUrl')?.value || cloudConfig.firebaseUrl || '').trim().replace(/\/+$/, '');
+      const apiKey = (document.getElementById('cfgFirebaseApiKey')?.value || cloudConfig.firebaseApiKey || '').trim();
+      const authDomainInput = (document.getElementById('cfgFirebaseAuthDomain')?.value || cloudConfig.firebaseAuthDomain || '').trim();
+      const msgEl = document.getElementById('cloudStatusMsg');
+      const btn = document.getElementById('firebaseSignInBtn');
+
+      if (!apiKey) {
+        if (msgEl) {
+          msgEl.textContent = 'Enter your Firebase Web API Key first (Firebase Console → Project Settings → General).';
+          msgEl.classList.remove('hidden');
+        }
+        return;
+      }
+      const authDomain = resolveFirebaseAuthDomain(authDomainInput, fbUrl);
+      if (!authDomain) {
+        if (msgEl) {
+          msgEl.textContent = 'Enter your Firebase Realtime Database URL (or Auth Domain) first.';
+          msgEl.classList.remove('hidden');
+        }
+        return;
+      }
+      if (typeof firebase === 'undefined') {
+        if (msgEl) {
+          msgEl.textContent = 'Firebase Auth SDK failed to load. Check your internet connection and reload.';
+          msgEl.classList.remove('hidden');
+        }
+        return;
+      }
+
+      if (fbUrl) cloudConfig.firebaseUrl = fbUrl;
+      cloudConfig.firebaseApiKey = apiKey;
+      cloudConfig.firebaseAuthDomain = authDomainInput;
+      try { localStorage.setItem(CONFIG_KEY, JSON.stringify(cloudConfig)); } catch (e) {}
+
+      const auth = initFirebaseAuthSdk();
+      if (!auth) {
+        if (msgEl) {
+          msgEl.textContent = 'Could not initialize Firebase Auth. Double-check your Web API Key and Auth Domain.';
+          msgEl.classList.remove('hidden');
+        }
+        return;
+      }
+
+      if (btn) btn.disabled = true;
+      try {
+        const provider = new firebase.auth.GoogleAuthProvider();
+        provider.setCustomParameters({ prompt: 'select_account' });
+        const result = await auth.signInWithPopup(provider);
+        firebaseUser = result.user || auth.currentUser;
+        updateFirebaseAuthUI();
+        updateCloudBadge();
+        if (msgEl) {
+          msgEl.textContent = `Signed in as ${firebaseUser?.email || 'Google user'}. Testing database connection...`;
+          msgEl.classList.remove('hidden');
+        }
+        if (cloudConfig.firebaseUrl) {
+          const testRes = await firebaseFetch('models');
+          if (msgEl) {
+            msgEl.textContent = testRes.ok
+              ? `Signed in as ${firebaseUser?.email} · Firebase RTDB: OK`
+              : `Signed in as ${firebaseUser?.email} · Firebase RTDB: HTTP ${testRes.status} (verify your email matches your database rules)`;
+          }
+          if (testRes.ok) await fetchModelsFromFirebase();
+        }
+      } catch (e) {
+        if (e && (e.code === 'auth/popup-blocked' || e.code === 'auth/operation-not-supported-in-this-environment')) {
+          try {
+            const provider = new firebase.auth.GoogleAuthProvider();
+            await auth.signInWithRedirect(provider);
+            return;
+          } catch (redirErr) {
+            e = redirErr;
+          }
+        }
+        if (msgEl) {
+          const hint = e?.code === 'auth/unauthorized-domain'
+            ? ` Add "${window.location.hostname}" under Firebase Console → Authentication → Settings → Authorized domains.`
+            : '';
+          msgEl.textContent = `Google sign-in failed: ${e?.message || e}${hint}`;
+          msgEl.classList.remove('hidden');
+        }
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    async function signOutFirebase() {
+      try {
+        if (firebaseAuthInstance) {
+          await firebaseAuthInstance.signOut();
+        }
+      } catch (e) {}
+      firebaseUser = null;
+      updateFirebaseAuthUI();
+      updateCloudBadge();
+      const msgEl = document.getElementById('cloudStatusMsg');
+      if (msgEl) {
+        msgEl.textContent = 'Signed out of Google / Firebase on this device.';
+        msgEl.classList.remove('hidden');
+      }
+    }
+
+    async function getFirebaseIdToken(forceRefresh = false) {
+      if (!cloudConfig.firebaseApiKey) return '';
+      if (!firebaseAuthInstance) initFirebaseAuthSdk();
+      await firebaseAuthReadyPromise;
+      const user = firebaseUser || (firebaseAuthInstance && firebaseAuthInstance.currentUser);
+      if (!user) return '';
+      try {
+        return await user.getIdToken(forceRefresh);
+      } catch (e) {
+        console.warn('Firebase getIdToken failed:', e);
+        return '';
+      }
+    }
+
+    function buildFirebaseRestUrl(path, idToken) {
+      const base = cloudConfig.firebaseUrl.replace(/\/+$/, '');
+      const cleanPath = String(path || '').replace(/^\/+/, '');
+      const authQuery = idToken ? `?auth=${encodeURIComponent(idToken)}` : '';
+      return `${base}/${cleanPath}.json${authQuery}`;
+    }
+
+    async function firebaseFetch(path, options = {}, timeoutMs = 0) {
+      const doReq = (token) => {
+        const url = buildFirebaseRestUrl(path, token);
+        return timeoutMs > 0 ? fetchWithTimeout(url, options, timeoutMs) : fetch(url, options);
+      };
+
+      let token = await getFirebaseIdToken(false);
+      let res = await doReq(token);
+      if (res.status === 401 && isFirebaseSignedIn()) {
+        token = await getFirebaseIdToken(true);
+        if (token) {
+          res = await doReq(token);
+        }
+      }
+      return res;
     }
 
     function loadConfig() {
@@ -966,20 +1282,29 @@
       } catch (e) {}
       if (document.getElementById('cfgFirebaseUrl')) {
         document.getElementById('cfgFirebaseUrl').value = cloudConfig.firebaseUrl || '';
+        document.getElementById('cfgFirebaseApiKey').value = cloudConfig.firebaseApiKey || '';
+        if (document.getElementById('cfgFirebaseAuthDomain')) {
+          document.getElementById('cfgFirebaseAuthDomain').value = cloudConfig.firebaseAuthDomain || '';
+        }
         document.getElementById('cfgGasUrl').value = cloudConfig.gasUrl || '';
         document.getElementById('cfgApiSecret').value = cloudConfig.apiSecret || '';
       }
+      initFirebaseAuthSdk();
       updateCloudBadge();
     }
 
     function updateCloudBadge() {
       const badge = document.getElementById('cloudStatusBadge');
       if (!badge) return;
-      if (cloudConfig.firebaseUrl && cloudConfig.gasUrl) {
-        badge.textContent = 'Firebase + Drive Connected';
+      const needsSignIn = Boolean(cloudConfig.firebaseUrl && cloudConfig.firebaseApiKey && !isFirebaseSignedIn());
+      if (needsSignIn) {
+        badge.textContent = 'Firebase (Sign In Required)';
+        badge.style.color = 'var(--brass)';
+      } else if (cloudConfig.firebaseUrl && cloudConfig.gasUrl) {
+        badge.textContent = isFirebaseSignedIn() ? 'Firebase (Auth) + Drive Connected' : 'Firebase + Drive Connected';
         badge.style.color = 'var(--accent)';
       } else if (cloudConfig.firebaseUrl) {
-        badge.textContent = 'Firebase Connected';
+        badge.textContent = isFirebaseSignedIn() ? 'Firebase Connected (Auth)' : 'Firebase Connected';
         badge.style.color = 'var(--accent)';
       } else {
         badge.textContent = 'Local Mode';
@@ -1017,8 +1342,7 @@
     async function syncCategoriesToFirebase() {
       if (!cloudConfig.firebaseUrl) return;
       try {
-        const base = cloudConfig.firebaseUrl.replace(/\/+$/, '');
-        await fetch(`${base}/categories.json`, {
+        await firebaseFetch('categories', {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(vaultCategories)
@@ -1065,9 +1389,8 @@
     async function fetchModelsFromFirebase() {
       if (!cloudConfig.firebaseUrl) return;
       try {
-        const base = cloudConfig.firebaseUrl.replace(/\/+$/, '');
         try {
-          const catRes = await fetch(`${base}/categories.json`);
+          const catRes = await firebaseFetch('categories');
           if (catRes.ok) {
             const catData = await catRes.json();
             if (Array.isArray(catData) && catData.length > 0) {
@@ -1076,7 +1399,7 @@
             }
           }
         } catch (e) {}
-        const res = await fetch(`${base}/models.json`);
+        const res = await firebaseFetch('models');
         if (!res.ok) return;
         const data = await res.json();
         if (data && typeof data === 'object') {
@@ -1095,8 +1418,7 @@
     async function syncModelToFirebase(model) {
       if (!cloudConfig.firebaseUrl || !model || !model.id) return;
       try {
-        const base = cloudConfig.firebaseUrl.replace(/\/+$/, '');
-        await fetchWithTimeout(`${base}/models/${encodeURIComponent(model.id)}.json`, {
+        await firebaseFetch(`models/${encodeURIComponent(model.id)}`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(serializeModel(model))
@@ -1109,8 +1431,7 @@
     async function deleteModelFromFirebase(id) {
       if (!cloudConfig.firebaseUrl || !id) return;
       try {
-        const base = cloudConfig.firebaseUrl.replace(/\/+$/, '');
-        await fetch(`${base}/models/${encodeURIComponent(id)}.json`, { method: 'DELETE' });
+        await firebaseFetch(`models/${encodeURIComponent(id)}`, { method: 'DELETE' });
       } catch (e) {
         console.warn('Firebase delete failed:', e);
       }
@@ -3990,9 +4311,12 @@
 
     async function saveAndTestCloudConfig() {
       cloudConfig.firebaseUrl = document.getElementById('cfgFirebaseUrl').value.trim().replace(/\/+$/, '');
+      cloudConfig.firebaseApiKey = (document.getElementById('cfgFirebaseApiKey')?.value || '').trim();
+      cloudConfig.firebaseAuthDomain = (document.getElementById('cfgFirebaseAuthDomain')?.value || '').trim();
       cloudConfig.gasUrl = document.getElementById('cfgGasUrl').value.trim();
       cloudConfig.apiSecret = document.getElementById('cfgApiSecret').value.trim();
       try { localStorage.setItem(CONFIG_KEY, JSON.stringify(cloudConfig)); } catch (e) {}
+      initFirebaseAuthSdk();
       updateCloudBadge();
 
       const msgEl = document.getElementById('cloudStatusMsg');
@@ -4002,8 +4326,14 @@
       const parts = [];
       if (cloudConfig.firebaseUrl) {
         try {
-          const r = await fetch(`${cloudConfig.firebaseUrl}/models.json`);
-          parts.push(r.ok ? 'Firebase: OK' : `Firebase: HTTP ${r.status}`);
+          const r = await firebaseFetch('models');
+          if (r.ok) {
+            parts.push(isFirebaseSignedIn() ? 'Firebase: OK (Authenticated)' : 'Firebase: OK');
+          } else if (r.status === 401) {
+            parts.push('Firebase: HTTP 401 (Sign in above to authenticate)');
+          } else {
+            parts.push(`Firebase: HTTP ${r.status}`);
+          }
         } catch (e) {
           parts.push('Firebase: Failed');
         }
@@ -4014,7 +4344,11 @@
           const sec = cloudConfig.apiSecret ? `&secret=${encodeURIComponent(cloudConfig.apiSecret)}` : '';
           const r = await fetch(`${cloudConfig.gasUrl}${sep}action=ping${sec}`);
           const d = await r.json();
-          parts.push(d.ok ? 'Apps Script: OK' : `Apps Script: ${d.error}`);
+          if (d.ok) {
+            parts.push(d.firebaseAuthConfigured ? 'Apps Script: OK (Firebase Auth set)' : 'Apps Script: OK');
+          } else {
+            parts.push(`Apps Script: ${d.error}`);
+          }
         } catch (e) {
           parts.push('Apps Script: Failed');
         }
