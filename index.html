@@ -419,8 +419,11 @@
           </p>
         </div>
         <div class="flex items-center gap-2 flex-wrap shrink-0">
-          <button onclick="batchGenerateMissingPictures()" class="vault-btn-primary px-3 py-1.5 text-xs">
-            Auto-Generate Missing Pictures
+          <button onclick="batchGenerateMissingPictures(false)" class="vault-btn-primary px-3 py-1.5 text-xs">
+            Extract Missing Previews
+          </button>
+          <button onclick="batchGenerateMissingPictures(true)" class="vault-btn-ghost px-3 py-1.5 text-xs" title="Download STL/3MF/ZIP files from Google Drive to replace placeholder box thumbnails with real previews">
+            Rebuild All Previews from Drive
           </button>
           <button onclick="batchAutoCategorizeModels()" class="vault-btn-ghost px-3 py-1.5 text-xs">
             Auto-Categorize All
@@ -602,16 +605,21 @@
       </div>
 
       <div class="flex-1 overflow-y-auto p-5 space-y-5">
-        <!-- Three.js 3D Preview -->
+        <!-- Three.js 3D Preview / Photo Preview -->
         <div class="vault-card overflow-hidden">
           <div class="relative w-full h-52" style="background-color: var(--canvas-bg);">
             <canvas id="threeCanvas" class="w-full h-full block cursor-grab active:cursor-grabbing"></canvas>
+            <img id="drawerPreviewImg" alt="Model preview" class="hidden absolute inset-0 w-full h-full object-contain p-2" style="background-color: var(--canvas-bg);" />
+            <div id="viewerStatusOverlay" class="hidden absolute inset-0 flex flex-col items-center justify-center gap-1.5 px-4 text-center text-xs pointer-events-none" style="background-color: rgba(16, 16, 18, 0.72); color: var(--muted);">
+              <span id="viewerStatusText">Loading 3D preview...</span>
+            </div>
             <div id="viewerDimsOverlay" style="background-color: var(--surface); border: 1px solid var(--border);" class="absolute bottom-2.5 left-2.5 px-2 py-0.5 rounded text-[11px] font-mono">
-              84.0 × 126.0 × 42.5 mm
+              —
             </div>
             <div class="absolute top-2.5 right-2.5 flex gap-1.5">
-              <button onclick="toggleWireframe()" style="background-color: var(--surface); border: 1px solid var(--border);" class="px-2 py-0.5 rounded text-[11px]">Wire</button>
-              <button onclick="toggleAutoRotate()" style="background-color: var(--surface); border: 1px solid var(--border);" class="px-2 py-0.5 rounded text-[11px]">Spin</button>
+              <button id="viewerModeToggleBtn" onclick="toggleDrawerViewerMode()" style="background-color: var(--surface); border: 1px solid var(--border);" class="hidden px-2 py-0.5 rounded text-[11px]">Photo</button>
+              <button id="viewerWireBtn" onclick="toggleWireframe()" style="background-color: var(--surface); border: 1px solid var(--border);" class="px-2 py-0.5 rounded text-[11px]">Wire</button>
+              <button id="viewerSpinBtn" onclick="toggleAutoRotate()" style="background-color: var(--surface); border: 1px solid var(--border);" class="px-2 py-0.5 rounded text-[11px]">Spin</button>
             </div>
           </div>
         </div>
@@ -1443,6 +1451,209 @@
       updateThreeThemeColors();
     }
 
+    let drawerViewerMode = '3d'; // '3d' | 'photo'
+    let drawerHasRealMesh = false;
+    let drawerPhotoUrl = '';
+
+    function clearThreeMesh() {
+      if (currentMesh && scene) {
+        scene.remove(currentMesh);
+        currentMesh = null;
+      }
+    }
+
+    function setDrawerViewerStatus(text) {
+      const overlay = document.getElementById('viewerStatusOverlay');
+      const label = document.getElementById('viewerStatusText');
+      if (!overlay || !label) return;
+      if (text) {
+        label.textContent = text;
+        overlay.classList.remove('hidden');
+      } else {
+        overlay.classList.add('hidden');
+      }
+    }
+
+    function setDrawerViewerMode(mode) {
+      drawerViewerMode = mode;
+      const imgEl = document.getElementById('drawerPreviewImg');
+      const toggleBtn = document.getElementById('viewerModeToggleBtn');
+      const wireBtn = document.getElementById('viewerWireBtn');
+      const spinBtn = document.getElementById('viewerSpinBtn');
+      const showPhoto = mode === 'photo' && Boolean(drawerPhotoUrl);
+
+      if (imgEl) {
+        if (showPhoto) {
+          imgEl.src = drawerPhotoUrl;
+          imgEl.classList.remove('hidden');
+        } else {
+          imgEl.classList.add('hidden');
+        }
+      }
+      if (wireBtn) wireBtn.classList.toggle('hidden', showPhoto || !drawerHasRealMesh);
+      if (spinBtn) spinBtn.classList.toggle('hidden', showPhoto || !drawerHasRealMesh);
+      if (toggleBtn) {
+        if (drawerHasRealMesh && drawerPhotoUrl) {
+          toggleBtn.classList.remove('hidden');
+          toggleBtn.textContent = showPhoto ? '3D Mesh' : 'Photo';
+        } else {
+          toggleBtn.classList.add('hidden');
+        }
+      }
+    }
+
+    function toggleDrawerViewerMode() {
+      setDrawerViewerMode(drawerViewerMode === 'photo' ? '3d' : 'photo');
+    }
+
+    /**
+     * Parses a 3MF ZIP archive's .model XML files into a single THREE.BufferGeometry.
+     * Supports standard 3D/3dmodel.model and Bambu/Orca multi-part 3D/Objects/*.model.
+     */
+    async function parse3mfZipToGeometry(zip) {
+      const entries = Object.keys(zip.files).filter((e) => /\.model$/i.test(e) && !e.startsWith('__MACOSX'));
+      if (!entries.length) return null;
+
+      // Prefer 3D/Objects/*.model when present (Bambu/Orca stores meshes there), plus 3D/3dmodel.model
+      const positions = [];
+      const MAX_TRIANGLES = 250000;
+      let triCount = 0;
+
+      for (const path of entries) {
+        if (triCount >= MAX_TRIANGLES) break;
+        const xml = await zip.files[path].async('string');
+        if (!xml || !xml.includes('<vertex')) continue;
+
+        const meshBlocks = xml.match(/<mesh[\s\S]*?<\/mesh>/gi) || [];
+        for (const meshXml of meshBlocks) {
+          if (triCount >= MAX_TRIANGLES) break;
+          const verts = [];
+          const vRe = /<vertex\b[^>]*>/gi;
+          let vm;
+          while ((vm = vRe.exec(meshXml)) !== null) {
+            const tag = vm[0];
+            const xm = tag.match(/\bx=["']([^"']+)["']/i);
+            const ym = tag.match(/\by=["']([^"']+)["']/i);
+            const zm = tag.match(/\bz=["']([^"']+)["']/i);
+            verts.push([
+              xm ? parseFloat(xm[1]) : 0,
+              ym ? parseFloat(ym[1]) : 0,
+              zm ? parseFloat(zm[1]) : 0
+            ]);
+          }
+          if (verts.length < 3) continue;
+
+          const tRe = /<triangle\b[^>]*>/gi;
+          let tm;
+          while ((tm = tRe.exec(meshXml)) !== null && triCount < MAX_TRIANGLES) {
+            const tag = tm[0];
+            const m1 = tag.match(/\bv1=["'](\d+)["']/i);
+            const m2 = tag.match(/\bv2=["'](\d+)["']/i);
+            const m3 = tag.match(/\bv3=["'](\d+)["']/i);
+            if (!m1 || !m2 || !m3) continue;
+            const a = verts[parseInt(m1[1], 10)];
+            const b = verts[parseInt(m2[1], 10)];
+            const c = verts[parseInt(m3[1], 10)];
+            if (!a || !b || !c) continue;
+            // Convert Z-up (3MF/CAD) to Y-up (Three.js)
+            positions.push(
+              a[0], a[2], -a[1],
+              b[0], b[2], -b[1],
+              c[0], c[2], -c[1]
+            );
+            triCount++;
+          }
+        }
+      }
+
+      if (positions.length < 9) return null;
+      const geometry = new THREE.BufferGeometry();
+      geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+      geometry.computeVertexNormals();
+      geometry.computeBoundingBox();
+      return geometry;
+    }
+
+    function findBestThumbnailEntryInZip(entries) {
+      const clean = entries.filter((e) => !e.startsWith('__MACOSX') && !e.endsWith('/'));
+      return (
+        clean.find((e) => /metadata\/plate_1\.png$/i.test(e)) ||
+        clean.find((e) => /metadata\/plate_\d+\.png$/i.test(e)) ||
+        clean.find((e) => /metadata\/(top_1|thumbnail|plate_1_small)\.png$/i.test(e)) ||
+        clean.find((e) => /thumbnails?\/.*\.(png|jpe?g|webp)$/i.test(e)) ||
+        clean.find((e) => /images?\/.*\.(png|jpe?g|webp)$/i.test(e)) ||
+        clean.find((e) => /\.(png|jpe?g|webp)$/i.test(e) && !/pick_|mask|icon/i.test(e)) ||
+        null
+      );
+    }
+
+    async function extractPreviewFromArchiveBuffer(arrayBuffer, ext) {
+      const lowerExt = String(ext || '').toLowerCase();
+      let geometry = null;
+      let thumbnailDataUrl = '';
+
+      if (lowerExt === 'stl') {
+        geometry = parseStlBufferToGeometry(arrayBuffer);
+        if (geometry) {
+          thumbnailDataUrl = renderGeometrySnapshotDataUrl(geometry);
+        }
+        return { geometry, thumbnailDataUrl };
+      }
+
+      if ((lowerExt === '3mf' || lowerExt === 'zip') && window.JSZip) {
+        const zip = await JSZip.loadAsync(arrayBuffer);
+        const entries = Object.keys(zip.files);
+
+        // 1. Try embedded PNG/JPG thumbnail
+        const thumbPath = findBestThumbnailEntryInZip(entries);
+        if (thumbPath) {
+          const rawB64 = await zip.files[thumbPath].async('base64');
+          const mime = /\.jpe?g$/i.test(thumbPath)
+            ? 'image/jpeg'
+            : /\.webp$/i.test(thumbPath)
+              ? 'image/webp'
+              : 'image/png';
+          thumbnailDataUrl = await resizeDataUrl(`data:${mime};base64,${rawB64}`, 320);
+        }
+
+        // 2. Try extracting 3D geometry (direct 3MF mesh or inner STL/3MF inside ZIP)
+        if (lowerExt === '3mf') {
+          try {
+            geometry = await parse3mfZipToGeometry(zip);
+          } catch (e) {
+            console.warn('3MF mesh parse failed:', e);
+          }
+        } else {
+          const innerStl = entries.find((e) => /\.stl$/i.test(e) && !e.startsWith('__MACOSX'));
+          const inner3mf = entries.find((e) => /\.3mf$/i.test(e) && !e.startsWith('__MACOSX'));
+          if (innerStl) {
+            try {
+              geometry = parseStlBufferToGeometry(await zip.files[innerStl].async('arraybuffer'));
+            } catch (e) {}
+          } else if (inner3mf) {
+            try {
+              const innerZip = await JSZip.loadAsync(await zip.files[inner3mf].async('arraybuffer'));
+              if (!thumbnailDataUrl) {
+                const innerThumb = findBestThumbnailEntryInZip(Object.keys(innerZip.files));
+                if (innerThumb) {
+                  const rawB64 = await innerZip.files[innerThumb].async('base64');
+                  thumbnailDataUrl = await resizeDataUrl(`data:image/png;base64,${rawB64}`, 320);
+                }
+              }
+              geometry = await parse3mfZipToGeometry(innerZip);
+            } catch (e) {}
+          }
+        }
+
+        // 3. If no embedded image existed, render a real 3D snapshot from the parsed geometry
+        if (!thumbnailDataUrl && geometry) {
+          thumbnailDataUrl = renderGeometrySnapshotDataUrl(geometry);
+        }
+      }
+
+      return { geometry, thumbnailDataUrl };
+    }
+
     async function openModelDrawer(id) {
       if (currentTab !== 'library' && currentTab !== 'queue') return;
       activeDrawerModelId = id;
@@ -1454,33 +1665,85 @@
         if (!m) return;
         document.getElementById('viewerDimsOverlay').textContent = m.specs?.dimensionsDisplay || '—';
 
+        drawerPhotoUrl = getModelPictureUrl(m);
+        drawerHasRealMesh = Boolean(m.customGeometry);
+        clearThreeMesh();
+        setDrawerViewerStatus('');
+
         if (m.customGeometry) {
           loadCustomStlGeometry(m.customGeometry);
+          setDrawerViewerMode('3d');
           return;
         }
 
-        // Stream real STL from Google Drive if stored there
-        const driveStl = (m.files || []).find((f) => f.driveFileId && f.extension === 'stl');
-        if (driveStl && cloudConfig.gasUrl) {
-          buildPresetMesh(m.shapePreset || 'gridfinity');
+        // Show existing real photo immediately while any Drive mesh loads
+        if (drawerPhotoUrl) {
+          setDrawerViewerMode('photo');
+        } else {
+          setDrawerViewerMode('3d');
+        }
+
+        // Stream real STL, 3MF, or ZIP from Google Drive if stored there
+        const drivePreviewFile =
+          (m.files || []).find((f) => f.driveFileId && f.extension === 'stl') ||
+          (m.files || []).find((f) => f.driveFileId && f.extension === '3mf') ||
+          (m.files || []).find((f) => f.driveFileId && f.extension === 'zip');
+
+        if (drivePreviewFile && cloudConfig.gasUrl) {
+          if (!drawerPhotoUrl) {
+            setDrawerViewerStatus(`Loading ${drivePreviewFile.fileName} from Drive...`);
+          }
           try {
             const sep = cloudConfig.gasUrl.includes('?') ? '&' : '?';
             const secretPart = cloudConfig.apiSecret ? `&secret=${encodeURIComponent(cloudConfig.apiSecret)}` : '';
-            const res = await fetch(`${cloudConfig.gasUrl}${sep}action=getFile&driveFileId=${encodeURIComponent(driveStl.driveFileId)}${secretPart}`);
+            const res = await fetch(`${cloudConfig.gasUrl}${sep}action=getFile&driveFileId=${encodeURIComponent(drivePreviewFile.driveFileId)}${secretPart}`);
             const data = await res.json();
+            if (activeDrawerModelId !== id) return;
             if (data.ok && data.base64) {
               const bin = atob(data.base64);
               const bytes = new Uint8Array(bin.length);
               for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-              const geom = parseStlBufferToGeometry(bytes.buffer);
-              m.customGeometry = geom;
-              if (activeDrawerModelId === id) loadCustomStlGeometry(geom);
+              const { geometry, thumbnailDataUrl } = await extractPreviewFromArchiveBuffer(bytes.buffer, drivePreviewFile.extension);
+              if (activeDrawerModelId !== id) return;
+
+              let updatedThumb = false;
+              if (thumbnailDataUrl && (!m.thumbnailDataUrl || m.thumbnailIsPlaceholder)) {
+                m.thumbnailDataUrl = thumbnailDataUrl;
+                delete m.thumbnailIsPlaceholder;
+                drawerPhotoUrl = thumbnailDataUrl;
+                updatedThumb = true;
+              }
+              if (geometry) {
+                m.customGeometry = geometry;
+                drawerHasRealMesh = true;
+                setDrawerViewerStatus('');
+                loadCustomStlGeometry(geometry);
+                setDrawerViewerMode('3d');
+              } else if (drawerPhotoUrl) {
+                setDrawerViewerStatus('');
+                setDrawerViewerMode('photo');
+              } else {
+                setDrawerViewerStatus('No 3D mesh or preview image in this archive.');
+              }
+              if (updatedThumb) {
+                saveModels();
+                syncModelToFirebase(m);
+              }
+              return;
             }
           } catch (e) {
-            console.warn('Drive STL stream failed:', e);
+            console.warn('Drive preview stream failed:', e);
           }
+        }
+
+        // No Drive mesh available: show real photo if present, otherwise clean empty state
+        if (activeDrawerModelId !== id) return;
+        if (drawerPhotoUrl) {
+          setDrawerViewerStatus('');
+          setDrawerViewerMode('photo');
         } else {
-          buildPresetMesh(m.shapePreset || 'gridfinity');
+          setDrawerViewerStatus('No 3D mesh or preview image yet — upload a photo or attach an STL/3MF.');
+          setDrawerViewerMode('3d');
         }
       });
     }
@@ -2173,7 +2436,10 @@
             ${originText(m)} · ${m.category || 'Uncategorized'} · ${m.specs?.estimatedPrintTimeDisplay || '—'} · ${m.specs?.filamentWeightGrams || '—'}g
           </div>
           <div class="flex items-center gap-1.5">
-            <button onclick="captureCurrentViewerAsThumbnail('${m.id}')" title="Save current 3D view as model thumbnail" class="vault-btn-ghost px-2.5 py-1 text-xs">
+            <button onclick="promptUploadCustomPhoto('${m.id}')" title="Upload a preview photo for this model" class="vault-btn-ghost px-2.5 py-1 text-xs">
+              🖼️ Photo
+            </button>
+            <button onclick="captureCurrentViewerAsThumbnail('${m.id}')" title="Save current 3D mesh view as model thumbnail" class="vault-btn-ghost px-2.5 py-1 text-xs">
               📸 Snapshot
             </button>
             <button onclick="document.getElementById('editMetaBox').classList.toggle('hidden')" class="vault-btn-ghost px-2.5 py-1 text-xs">
@@ -2606,11 +2872,14 @@
 
     function captureCurrentViewerAsThumbnail(id) {
       const m = models.find((x) => x.id === id);
-      if (!m || !renderer || !scene || !camera) return;
+      if (!m || !renderer || !scene || !camera || !drawerHasRealMesh) return;
       renderer.render(scene, camera);
       const canvas = document.getElementById('threeCanvas');
       if (!canvas) return;
-      m.thumbnailDataUrl = canvas.toDataURL('image/png');
+      const dataUrl = canvas.toDataURL('image/png');
+      m.thumbnailDataUrl = dataUrl;
+      delete m.thumbnailIsPlaceholder;
+      drawerPhotoUrl = dataUrl;
       saveModels();
       syncModelToFirebase(m);
     }
@@ -2707,15 +2976,16 @@
             applyDetectedSource('thingiverse');
           }
 
-          // 1. Find embedded plate/model PNG thumbnail
-          const thumbPath =
-            entries.find((e) => /metadata\/plate_1\.png$/i.test(e)) ||
-            entries.find((e) => /thumbnails?\/.*\.png$/i.test(e)) ||
-            entries.find((e) => /\.(png|jpg|jpeg)$/i.test(e) && !e.startsWith('__MACOSX'));
+          // 1. Find embedded plate/model PNG/JPG thumbnail
+          const thumbPath = findBestThumbnailEntryInZip(entries);
 
           if (thumbPath) {
             const rawB64 = await zip.files[thumbPath].async('base64');
-            const thumbMime = /\.jpe?g$/i.test(thumbPath) ? 'image/jpeg' : 'image/png';
+            const thumbMime = /\.jpe?g$/i.test(thumbPath)
+              ? 'image/jpeg'
+              : /\.webp$/i.test(thumbPath)
+                ? 'image/webp'
+                : 'image/png';
             const compactDataUrl = await resizeDataUrl(`data:${thumbMime};base64,` + rawB64, 320);
             pendingThumbnailDataUrl = compactDataUrl;
             pendingThumbnailBase64 = compactDataUrl.split(',')[1] || rawB64;
@@ -2772,32 +3042,56 @@
             }
           }
 
-          // 4. If it's a .zip from Thingiverse/Printables, measure the first .stl inside it!
-          if (ext === 'zip') {
+          // 4. Parse 3D geometry from .3mf or inner .stl/.3mf in .zip for dimensions & real 3D preview
+          let parsedGeom = null;
+          if (ext === '3mf') {
+            try {
+              parsedGeom = await parse3mfZipToGeometry(zip);
+            } catch (e) {
+              console.warn('3MF mesh parse failed:', e);
+            }
+          } else if (ext === 'zip') {
             const innerStl = entries.find((e) => /\.stl$/i.test(e) && !e.startsWith('__MACOSX'));
+            const inner3mf = entries.find((e) => /\.3mf$/i.test(e) && !e.startsWith('__MACOSX'));
             if (innerStl) {
               const stlBuf = await zip.files[innerStl].async('arraybuffer');
-              const geom = parseStlBufferToGeometry(stlBuf);
-              geom.computeBoundingBox();
-              const size = new THREE.Vector3();
-              geom.boundingBox.getSize(size);
-              const dims = `${size.x.toFixed(1)} × ${size.y.toFixed(1)} × ${size.z.toFixed(1)}`;
-              pendingCustomGeometry = geom;
-              if (!pendingThumbnailDataUrl) {
-                const zipStlThumb = renderGeometryToThumbnailDataUrl(geom);
-                if (zipStlThumb) {
-                  pendingThumbnailDataUrl = zipStlThumb;
-                  pendingThumbnailBase64 = zipStlThumb.split(',')[1] || '';
-                  if (thumbImg && thumbWrap) {
-                    thumbImg.src = zipStlThumb;
-                    thumbWrap.classList.remove('hidden');
+              parsedGeom = parseStlBufferToGeometry(stlBuf);
+            } else if (inner3mf) {
+              try {
+                const innerZip = await JSZip.loadAsync(await zip.files[inner3mf].async('arraybuffer'));
+                if (!pendingThumbnailDataUrl) {
+                  const innerThumb = findBestThumbnailEntryInZip(Object.keys(innerZip.files));
+                  if (innerThumb) {
+                    const rawB64 = await innerZip.files[innerThumb].async('base64');
+                    const compactDataUrl = await resizeDataUrl('data:image/png;base64,' + rawB64, 320);
+                    pendingThumbnailDataUrl = compactDataUrl;
+                    pendingThumbnailBase64 = compactDataUrl.split(',')[1] || rawB64;
+                    if (thumbImg && thumbWrap) {
+                      thumbImg.src = compactDataUrl;
+                      thumbWrap.classList.remove('hidden');
+                    }
+                    extracted.push('thumbnail');
                   }
-                  extracted.push('3D thumbnail');
                 }
-              }
+                parsedGeom = await parse3mfZipToGeometry(innerZip);
+              } catch (e) {}
+            }
+          }
+
+          if (parsedGeom) {
+            parsedGeom.computeBoundingBox();
+            const size = new THREE.Vector3();
+            parsedGeom.boundingBox.getSize(size);
+            const dims = `${size.x.toFixed(1)} × ${size.y.toFixed(1)} × ${size.z.toFixed(1)}`;
+            pendingCustomGeometry = parsedGeom;
+            if (!document.getElementById('formDims').value) {
               document.getElementById('formDims').value = dims;
-              if (!pendingThumbnailDataUrl) {
-                const snapUrl = renderGeometrySnapshotDataUrl(geom);
+              autoFilledAnySpec = true;
+              extracted.push(dims + ' mm');
+            }
+            if (!pendingThumbnailDataUrl) {
+              const snapUrl = renderGeometrySnapshotDataUrl(parsedGeom);
+              if (snapUrl) {
                 pendingThumbnailDataUrl = snapUrl;
                 pendingThumbnailBase64 = snapUrl.split(',')[1] || '';
                 if (thumbImg && thumbWrap) {
@@ -2806,8 +3100,6 @@
                 }
                 extracted.push('3D preview');
               }
-              autoFilledAnySpec = true;
-              extracted.push(dims + ' mm');
             }
           }
 
@@ -3114,9 +3406,9 @@
       const modelId = 'm_' + Math.random().toString(36).slice(2, 8);
       const shapePreset = isP ? 'flange' : 'gridfinity';
 
-      // Ensure a preview picture is generated if none was extracted
-      if (!pendingThumbnailDataUrl) {
-        pendingThumbnailDataUrl = renderGeometrySnapshotDataUrl(pendingCustomGeometry, shapePreset);
+      // Only generate a 3D preview snapshot when real mesh geometry was parsed
+      if (!pendingThumbnailDataUrl && pendingCustomGeometry) {
+        pendingThumbnailDataUrl = renderGeometrySnapshotDataUrl(pendingCustomGeometry);
         pendingThumbnailBase64 = pendingThumbnailDataUrl.split(',')[1] || '';
       }
 
@@ -3483,13 +3775,29 @@
       el.classList.remove('hidden');
     }
 
-    function generateSnapshotForModel(id) {
+    async function generateSnapshotForModel(id) {
       const m = models.find((x) => x.id === id);
       if (!m) return;
-      m.thumbnailDataUrl = renderGeometrySnapshotDataUrl(m.customGeometry, m.shapePreset || 'gridfinity');
-      saveModels();
-      syncModelToFirebase(m);
-      showQaStatus(`Generated 3D preview snapshot for "${m.title}".`);
+      if (m.customGeometry) {
+        m.thumbnailDataUrl = renderGeometrySnapshotDataUrl(m.customGeometry);
+        delete m.thumbnailIsPlaceholder;
+        saveModels();
+        syncModelToFirebase(m);
+        showQaStatus(`Generated real 3D preview snapshot for "${m.title}".`);
+        return;
+      }
+      const hasDriveArchive = (m.files || []).some(
+        (f) => f.driveFileId && (f.extension === '3mf' || f.extension === 'zip' || f.extension === 'stl')
+      );
+      if (hasDriveArchive && cloudConfig.gasUrl) {
+        await extractPictureFromDriveArchive(id);
+        return;
+      }
+      if (/^https?:\/\//i.test((m.source?.url || '').trim()) && cloudConfig.gasUrl) {
+        await retrievePictureFromSourceUrl(id);
+        return;
+      }
+      showQaStatus(`"${m.title}" has no STL/3MF/ZIP file in Drive yet. Upload a photo or attach the model file to generate a real preview.`);
     }
 
     async function retrievePictureFromSourceUrl(id) {
@@ -3501,7 +3809,7 @@
         return;
       }
       if (!cloudConfig.gasUrl) {
-        showQaStatus('Configure your Google Apps Script URL in Setup to fetch OpenGraph images from external model pages, or use "Generate 3D Snapshot".');
+        showQaStatus('Configure your Google Apps Script URL in Setup to fetch OpenGraph images from external model pages.');
         return;
       }
       showQaStatus(`Retrieving preview image from ${url}...`);
@@ -3524,27 +3832,38 @@
             m.storage = m.storage || {};
             m.storage.thumbnailFallbackUrl = data.imageUrl;
           }
+          delete m.thumbnailIsPlaceholder;
           saveModels();
           syncModelToFirebase(m);
           showQaStatus(`Retrieved preview picture for "${m.title}".`);
         } else {
-          showQaStatus(`Could not scrape image (${data.error || 'none found'}). Falling back to 3D snapshot...`);
-          generateSnapshotForModel(id);
+          const hasDriveArchive = (m.files || []).some(
+            (f) => f.driveFileId && (f.extension === '3mf' || f.extension === 'zip' || f.extension === 'stl')
+          );
+          if (hasDriveArchive) {
+            showQaStatus(`Site blocked scraping (${data.error || 'none found'}). Extracting real preview from Google Drive file...`);
+            await extractPictureFromDriveArchive(id);
+          } else {
+            showQaStatus(`Could not scrape image from site (${data.error || 'blocked by Cloudflare'}). Open the model and upload/paste a screenshot or attach its STL/3MF.`);
+          }
         }
       } catch (err) {
         showQaStatus(`Source scrape failed (${err.message}).`);
       }
     }
 
-    async function extractPictureFromDriveArchive(id) {
+    async function extractPictureFromDriveArchive(id, silent = false) {
       const m = models.find((x) => x.id === id);
-      if (!m) return;
-      const driveArch = (m.files || []).find((f) => f.driveFileId && (f.extension === '3mf' || f.extension === 'zip' || f.extension === 'stl'));
+      if (!m) return false;
+      const driveArch =
+        (m.files || []).find((f) => f.driveFileId && f.extension === '3mf') ||
+        (m.files || []).find((f) => f.driveFileId && f.extension === 'stl') ||
+        (m.files || []).find((f) => f.driveFileId && f.extension === 'zip');
       if (!driveArch || !cloudConfig.gasUrl) {
-        promptAttachFileToModel(id);
-        return;
+        if (!silent) promptAttachFileToModel(id);
+        return false;
       }
-      showQaStatus(`Downloading ${driveArch.fileName} from Google Drive to extract preview...`);
+      if (!silent) showQaStatus(`Downloading ${driveArch.fileName} from Google Drive to extract preview...`);
       try {
         const sep = cloudConfig.gasUrl.includes('?') ? '&' : '?';
         const sec = cloudConfig.apiSecret ? `&secret=${encodeURIComponent(cloudConfig.apiSecret)}` : '';
@@ -3555,48 +3874,104 @@
         const bytes = new Uint8Array(bin.length);
         for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
 
-        if (driveArch.extension === 'stl') {
-          const geom = parseStlBufferToGeometry(bytes.buffer);
-          m.customGeometry = geom;
-          m.thumbnailDataUrl = renderGeometrySnapshotDataUrl(geom, m.shapePreset);
-        } else if (window.JSZip) {
-          const zip = await JSZip.loadAsync(bytes.buffer);
-          const entries = Object.keys(zip.files);
-          const thumbPath =
-            entries.find((e) => /metadata\/plate_1\.png$/i.test(e)) ||
-            entries.find((e) => /thumbnails?\/.*\.png$/i.test(e)) ||
-            entries.find((e) => /\.(png|jpg|jpeg)$/i.test(e) && !e.startsWith('__MACOSX'));
-          if (thumbPath) {
-            const rawB64 = await zip.files[thumbPath].async('base64');
-            m.thumbnailDataUrl = await resizeDataUrl('data:image/png;base64,' + rawB64, 320);
-          } else {
-            const innerStl = entries.find((e) => /\.stl$/i.test(e));
-            if (innerStl) {
-              const geom = parseStlBufferToGeometry(await zip.files[innerStl].async('arraybuffer'));
-              m.customGeometry = geom;
-              m.thumbnailDataUrl = renderGeometrySnapshotDataUrl(geom, m.shapePreset);
-            }
-          }
+        const { geometry, thumbnailDataUrl } = await extractPreviewFromArchiveBuffer(bytes.buffer, driveArch.extension);
+        if (geometry) m.customGeometry = geometry;
+        if (thumbnailDataUrl) {
+          m.thumbnailDataUrl = thumbnailDataUrl;
+          delete m.thumbnailIsPlaceholder;
+          saveModels();
+          syncModelToFirebase(m);
+          if (!silent) showQaStatus(`Extracted real preview picture from ${driveArch.fileName} for "${m.title}".`);
+          return true;
         }
-        saveModels();
-        syncModelToFirebase(m);
-        showQaStatus(`Extracted preview picture from ${driveArch.fileName} for "${m.title}".`);
+        if (!silent) showQaStatus(`No embedded image or 3D mesh found inside ${driveArch.fileName}.`);
+        return false;
       } catch (err) {
-        showQaStatus(`Drive extraction failed: ${err.message}`);
+        if (!silent) showQaStatus(`Drive extraction failed: ${err.message}`);
+        return false;
       }
     }
 
-    function batchGenerateMissingPictures() {
-      let count = 0;
-      models.forEach((m) => {
-        if (!getModelPictureUrl(m)) {
-          m.thumbnailDataUrl = renderGeometrySnapshotDataUrl(m.customGeometry, m.shapePreset || 'gridfinity');
-          syncModelToFirebase(m);
-          count++;
-        }
+    async function batchGenerateMissingPictures(rebuildAllDrive = false) {
+      if (!cloudConfig.gasUrl) {
+        showQaStatus('Connect your Google Apps Script URL in Setup to extract real previews from Drive files.');
+        return;
+      }
+      const targets = models.filter((m) => {
+        const hasDriveArchive = (m.files || []).some(
+          (f) => f.driveFileId && (f.extension === '3mf' || f.extension === 'zip' || f.extension === 'stl')
+        );
+        if (!hasDriveArchive) return false;
+        return rebuildAllDrive || !getModelPictureUrl(m);
       });
+      if (targets.length === 0) {
+        showQaStatus(
+          rebuildAllDrive
+            ? 'No models with STL/3MF/ZIP files in Google Drive were found.'
+            : 'No missing-picture models with Drive files found. Use "Rebuild All Previews from Drive" to replace placeholder box thumbnails.'
+        );
+        return;
+      }
+      let updated = 0;
+      let failed = 0;
+      for (let i = 0; i < targets.length; i++) {
+        const m = targets[i];
+        showQaStatus(`Rebuilding real preview ${i + 1}/${targets.length}: "${m.title}"...`);
+        const ok = await extractPictureFromDriveArchive(m.id, true);
+        if (ok) updated++;
+        else failed++;
+      }
       saveModels();
-      showQaStatus(count ? `Generated 3D preview snapshots for ${count} model(s).` : 'All models already have preview pictures.');
+      showQaStatus(
+        `Done! Rebuilt real previews for ${updated} of ${targets.length} model(s)` +
+        (failed ? ` (${failed} had no extractable image/mesh).` : '.')
+      );
+    }
+
+    let photoUploadTargetModelId = null;
+
+    function promptUploadCustomPhoto(id) {
+      photoUploadTargetModelId = id;
+      let input = document.getElementById('customModelPhotoInput');
+      if (!input) {
+        input = document.createElement('input');
+        input.id = 'customModelPhotoInput';
+        input.type = 'file';
+        input.accept = 'image/*';
+        input.className = 'hidden';
+        input.onchange = handleCustomModelPhotoSelected;
+        document.body.appendChild(input);
+      }
+      input.value = '';
+      input.click();
+    }
+
+    async function handleCustomModelPhotoSelected(e) {
+      const file = e.target.files?.[0];
+      const id = photoUploadTargetModelId;
+      photoUploadTargetModelId = null;
+      if (!file || !id) return;
+      const m = models.find((x) => x.id === id);
+      if (!m) return;
+      const reader = new FileReader();
+      reader.onload = async () => {
+        try {
+          const compact = await resizeDataUrl(String(reader.result || ''), 320);
+          m.thumbnailDataUrl = compact;
+          delete m.thumbnailIsPlaceholder;
+          saveModels();
+          syncModelToFirebase(m);
+          if (activeDrawerModelId === id) {
+            drawerPhotoUrl = compact;
+            setDrawerViewerStatus('');
+            setDrawerViewerMode('photo');
+          }
+          showQaStatus(`Updated preview photo for "${m.title}".`);
+        } catch (err) {
+          showQaStatus(`Could not process image: ${err.message}`);
+        }
+      };
+      reader.readAsDataURL(file);
     }
 
     function batchAutoCategorizeModels() {
@@ -3872,7 +4247,7 @@
         sourceType: 'other',
         shapePreset: 'gridfinity',
         ingestionState: modelFiles.length ? 'complete' : 'needs_files',
-        thumbnailDataUrl: renderGeometrySnapshotDataUrl(null, 'gridfinity'),
+        thumbnailDataUrl: '',
         createdAt: folder.createdAt || new Date().toISOString(),
         source: {
           isPersonalDesign: false,
