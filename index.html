@@ -2545,8 +2545,11 @@
             <button onclick="event.stopPropagation(); setWorkflowStatus('${m.id}', 'printing')" class="vault-btn-primary px-3 py-1.5 text-xs">
               ${isPrinting ? 'Printing' : 'Start'}
             </button>
-            <button onclick="event.stopPropagation(); setWorkflowStatus('${m.id}', 'printed')" class="vault-btn-ghost px-3 py-1.5 text-xs">
+            <button onclick="event.stopPropagation(); setWorkflowStatus('${m.id}', 'printed')" title="Mark as Printed and remove from queue" class="vault-btn-ghost px-3 py-1.5 text-xs">
               Done
+            </button>
+            <button onclick="event.stopPropagation(); setWorkflowStatus('${m.id}', 'archived')" title="Remove from queue without marking as Printed" class="vault-btn-ghost px-2.5 py-1.5 text-xs" style="color: var(--muted);">
+              Remove
             </button>
           </div>
         </div>
@@ -2899,7 +2902,7 @@
       const m = models.find((x) => x.id === id);
       if (!m) return;
       const wasQueued = m.workflow.status === 'queued' || m.workflow.status === 'printing';
-      m.workflow.status = m.workflow.status === 'queued' ? 'archived' : 'queued';
+      m.workflow.status = wasQueued ? 'archived' : 'queued';
       if (m.workflow.status === 'queued') m.workflow.queueOrder = models.filter((x) => x.workflow.status === 'queued').length;
       saveModels();
       syncModelToFirebase(m);
