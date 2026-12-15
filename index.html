@@ -1453,6 +1453,7 @@
             list.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
             models = list;
             saveModels();
+            detectPlaceholderThumbnails();
           }
         }
       } catch (e) {
@@ -2107,8 +2108,151 @@
       `;
     }
 
+    const detectedPlaceholderModelIds = new Set();
+    let placeholderRefBuffers = null;
+    let placeholderScanPromise = null;
+
     function getModelPictureUrl(m) {
       return m.thumbnailDataUrl || m.storage?.thumbnailFallbackUrl || '';
+    }
+
+    function isModelMissingRealPicture(m) {
+      if (!m) return true;
+      if (!getModelPictureUrl(m)) return true;
+      if (m.thumbnailIsPlaceholder) return true;
+      if (detectedPlaceholderModelIds.has(m.id)) return true;
+      return false;
+    }
+
+    function buildPlaceholderRefBuffers() {
+      if (placeholderRefBuffers) return placeholderRefBuffers;
+      const themes = [
+        { bg: 0x101012, gridMain: 0xff5a1f, gridSub: 0x27272d, accent: 0xff5a1f }, // workshop
+        { bg: 0xebe6dc, gridMain: 0xc84b22, gridSub: 0xd3cbbd, accent: 0xc84b22 }, // daylight
+        { bg: 0x091628, gridMain: 0x38bdf8, gridSub: 0x163256, accent: 0x38bdf8 }  // blueprint
+      ];
+      const presets = ['gridfinity', 'flange', 'gear'];
+      const refs = [];
+      const w = 360, h = 220, sw = 24, sh = 16;
+      const offCanvas = document.createElement('canvas');
+      offCanvas.width = w;
+      offCanvas.height = h;
+      const smallCanvas = document.createElement('canvas');
+      smallCanvas.width = sw;
+      smallCanvas.height = sh;
+      const sctx = smallCanvas.getContext('2d', { willReadFrequently: true });
+
+      let offRenderer = null;
+      try {
+        offRenderer = new THREE.WebGLRenderer({ canvas: offCanvas, antialias: true, preserveDrawingBuffer: true });
+        offRenderer.setSize(w, h, false);
+        const offCam = new THREE.PerspectiveCamera(40, w / h, 1, 2000);
+        offCam.position.set(110, 95, 135);
+        offCam.lookAt(0, 0, 0);
+
+        for (const t of themes) {
+          for (const preset of presets) {
+            const offScene = new THREE.Scene();
+            offScene.background = new THREE.Color(t.bg);
+            offScene.add(new THREE.HemisphereLight(0xffffff, 0x222222, 0.95));
+            const dLight = new THREE.DirectionalLight(0xffffff, 0.9);
+            dLight.position.set(120, 180, 130);
+            offScene.add(dLight);
+            const grid = new THREE.GridHelper(200, 20, t.gridMain, t.gridSub);
+            grid.position.y = -25;
+            offScene.add(grid);
+
+            const mat = new THREE.MeshStandardMaterial({ color: t.accent, roughness: 0.35, metalness: 0.18 });
+            const group = new THREE.Group();
+            if (preset === 'flange') {
+              const base = new THREE.Mesh(new THREE.CylinderGeometry(32, 32, 8, 32), mat); base.position.y = -15;
+              const shaft = new THREE.Mesh(new THREE.CylinderGeometry(16, 16, 36, 32), mat); shaft.position.y = 4;
+              const hex = new THREE.Mesh(new THREE.CylinderGeometry(24, 24, 10, 6), mat);
+              group.add(base, shaft, hex);
+            } else if (preset === 'gear') {
+              group.add(new THREE.Mesh(new THREE.TorusKnotGeometry(24, 7.5, 100, 16), mat));
+            } else {
+              const body = new THREE.Mesh(new THREE.BoxGeometry(64, 36, 92), mat); body.position.y = -4;
+              group.add(body);
+            }
+            group.rotation.y = 0.55;
+            offScene.add(group);
+            offRenderer.render(offScene, offCam);
+            sctx.clearRect(0, 0, sw, sh);
+            sctx.drawImage(offCanvas, 0, 0, sw, sh);
+            refs.push(new Uint8ClampedArray(sctx.getImageData(0, 0, sw, sh).data));
+          }
+        }
+      } catch (e) {
+        console.warn('Placeholder reference build skipped:', e);
+      } finally {
+        if (offRenderer) offRenderer.dispose();
+      }
+      placeholderRefBuffers = refs;
+      return refs;
+    }
+
+    function downsampleDataUrlToRgba(dataUrl, sw = 24, sh = 16) {
+      return new Promise((resolve) => {
+        const img = new Image();
+        img.onload = () => {
+          try {
+            const c = document.createElement('canvas');
+            c.width = sw;
+            c.height = sh;
+            const ctx = c.getContext('2d', { willReadFrequently: true });
+            ctx.drawImage(img, 0, 0, sw, sh);
+            resolve(ctx.getImageData(0, 0, sw, sh).data);
+          } catch (e) {
+            resolve(null);
+          }
+        };
+        img.onerror = () => resolve(null);
+        img.src = dataUrl;
+      });
+    }
+
+    async function detectPlaceholderThumbnails() {
+      if (placeholderScanPromise) return placeholderScanPromise;
+      placeholderScanPromise = (async () => {
+        const refs = buildPlaceholderRefBuffers();
+        if (!refs || !refs.length) return;
+        let changed = false;
+        for (const m of models) {
+          const url = m.thumbnailDataUrl || '';
+          if (!url.startsWith('data:image/png;base64,')) {
+            if (detectedPlaceholderModelIds.delete(m.id)) changed = true;
+            continue;
+          }
+          const pixels = await downsampleDataUrlToRgba(url, 24, 16);
+          if (!pixels) continue;
+          let isMatch = false;
+          for (const ref of refs) {
+            let diffSum = 0;
+            const n = pixels.length;
+            for (let i = 0; i < n; i += 4) {
+              diffSum += Math.abs(pixels[i] - ref[i]) + Math.abs(pixels[i + 1] - ref[i + 1]) + Math.abs(pixels[i + 2] - ref[i + 2]);
+            }
+            const mae = diffSum / ((n / 4) * 3);
+            if (mae < 10) {
+              isMatch = true;
+              break;
+            }
+          }
+          if (isMatch) {
+            if (!detectedPlaceholderModelIds.has(m.id)) {
+              detectedPlaceholderModelIds.add(m.id);
+              changed = true;
+            }
+          } else if (detectedPlaceholderModelIds.delete(m.id)) {
+            changed = true;
+          }
+        }
+        if (changed) renderAll();
+      })().finally(() => {
+        placeholderScanPromise = null;
+      });
+      return placeholderScanPromise;
     }
 
     function hasValidSourceReference(m) {
@@ -2135,7 +2279,7 @@
 
     function getModelQaIssues(m) {
       const issues = [];
-      if (!getModelPictureUrl(m)) issues.push('no_picture');
+      if (isModelMissingRealPicture(m)) issues.push('no_picture');
       if (!hasValidSourceReference(m)) issues.push('no_source');
       if (!m.category || m.category === 'Uncategorized' || m.category === 'Inbox') issues.push('uncategorized');
       if (!hasValidAssociatedFiles(m)) issues.push('no_files');
@@ -4000,21 +4144,25 @@
 
     async function batchGenerateMissingPictures(rebuildAllDrive = false) {
       if (!cloudConfig.gasUrl) {
-        showQaStatus('Connect your Google Apps Script URL in Setup to extract real previews from Drive files.');
+        showQaStatus('Connect your Google Apps Script URL in Setup to extract real previews from URLs or Drive files.');
         return;
       }
+      showQaStatus('Scanning for missing and generic placeholder-box thumbnails...');
+      await detectPlaceholderThumbnails();
+
       const targets = models.filter((m) => {
         const hasDriveArchive = (m.files || []).some(
           (f) => f.driveFileId && (f.extension === '3mf' || f.extension === 'zip' || f.extension === 'stl')
         );
-        if (!hasDriveArchive) return false;
-        return rebuildAllDrive || !getModelPictureUrl(m);
+        const hasHttpUrl = /^https?:\/\//i.test((m.source?.url || '').trim());
+        if (rebuildAllDrive) return hasDriveArchive;
+        return isModelMissingRealPicture(m) && (hasDriveArchive || hasHttpUrl);
       });
       if (targets.length === 0) {
         showQaStatus(
           rebuildAllDrive
             ? 'No models with STL/3MF/ZIP files in Google Drive were found.'
-            : 'No missing-picture models with Drive files found. Use "Rebuild All Previews from Drive" to replace placeholder box thumbnails.'
+            : 'All models already have real preview pictures (or have no Source URL / Drive file yet).'
         );
         return;
       }
@@ -4022,15 +4170,56 @@
       let failed = 0;
       for (let i = 0; i < targets.length; i++) {
         const m = targets[i];
-        showQaStatus(`Rebuilding real preview ${i + 1}/${targets.length}: "${m.title}"...`);
-        const ok = await extractPictureFromDriveArchive(m.id, true);
+        let ok = false;
+        const url = (m.source?.url || '').trim();
+        const hasDriveArchive = (m.files || []).some(
+          (f) => f.driveFileId && (f.extension === '3mf' || f.extension === 'zip' || f.extension === 'stl')
+        );
+
+        // 1. Unless explicitly rebuilding from Drive, try the source page hero image first
+        if (!rebuildAllDrive && /^https?:\/\//i.test(url)) {
+          showQaStatus(`Trying hero image ${i + 1}/${targets.length}: "${m.title}"...`);
+          try {
+            const res = await fetch(cloudConfig.gasUrl, {
+              method: 'POST',
+              headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+              body: JSON.stringify({
+                action: 'scrapeThumbnail',
+                secret: cloudConfig.apiSecret || '',
+                url
+              })
+            });
+            const data = await res.json();
+            if (data.ok && (data.base64 || data.imageUrl)) {
+              if (data.base64) {
+                const rawUrl = `data:${data.mimeType || 'image/png'};base64,${data.base64}`;
+                m.thumbnailDataUrl = await resizeDataUrl(rawUrl, 360);
+              } else {
+                m.storage = m.storage || {};
+                m.storage.thumbnailFallbackUrl = data.imageUrl;
+              }
+              delete m.thumbnailIsPlaceholder;
+              detectedPlaceholderModelIds.delete(m.id);
+              syncModelToFirebase(m);
+              ok = true;
+            }
+          } catch (e) {}
+        }
+
+        // 2. Fallback to extracting real embedded PNG or 3D mesh render from Google Drive
+        if (!ok && hasDriveArchive) {
+          showQaStatus(`Extracting Drive preview ${i + 1}/${targets.length}: "${m.title}"...`);
+          ok = await extractPictureFromDriveArchive(m.id, true);
+          if (ok) detectedPlaceholderModelIds.delete(m.id);
+        }
+
         if (ok) updated++;
         else failed++;
       }
       saveModels();
       showQaStatus(
-        `Done! Rebuilt real previews for ${updated} of ${targets.length} model(s)` +
-        (failed ? ` (${failed} had no extractable image/mesh).` : '.')
+        `Done! Updated real previews for ${updated} of ${targets.length} model(s)` +
+        (failed ? ` (${failed} had no extractable hero image or Drive mesh).` : '.')
       );
     }
 
@@ -4568,7 +4757,7 @@
       const reportEl = document.getElementById('qaReportContainer');
       if (!summaryEl || !reportEl) return;
 
-      const missingPics = models.filter((m) => !getModelPictureUrl(m));
+      const missingPics = models.filter((m) => isModelMissingRealPicture(m));
       const missingSources = models.filter((m) => !hasValidSourceReference(m));
       const uncategorized = models.filter((m) => !m.category || m.category === 'Uncategorized' || m.category === 'Inbox');
       const missingFiles = models.filter((m) => !hasValidAssociatedFiles(m));
@@ -5961,6 +6150,7 @@
         switchTab('library');
       }
       await fetchModelsFromFirebase();
+      detectPlaceholderThumbnails();
     });
   </script>
 </body>
