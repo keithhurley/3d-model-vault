@@ -1114,20 +1114,13 @@
       }
 
       try {
-        const existing = firebase.apps.find((a) => a.name === 'vault');
-        let app;
-        if (existing && firebaseAuthConfigKey === configKey) {
-          app = existing;
-        } else {
-          const appName = 'vault_' + Date.now();
-          app = firebase.initializeApp(
-            {
-              apiKey,
-              authDomain,
-              databaseURL: cloudConfig.firebaseUrl || undefined
-            },
-            appName
-          );
+        let app = firebase.apps.find((a) => a.name === '[DEFAULT]') || null;
+        if (!app) {
+          app = firebase.initializeApp({
+            apiKey,
+            authDomain,
+            databaseURL: cloudConfig.firebaseUrl || undefined
+          });
         }
 
         const auth = app.auth();
@@ -3068,18 +3061,30 @@
       return dataUrl;
     }
 
-    function captureCurrentViewerAsThumbnail(id) {
+    async function captureCurrentViewerAsThumbnail(id) {
       const m = models.find((x) => x.id === id);
-      if (!m || !renderer || !scene || !camera || !drawerHasRealMesh) return;
+      if (!m || !renderer || !scene || !camera || !drawerHasRealMesh) {
+        setDrawerHeroStatus('Load a 3D mesh first before taking a 3D snapshot.', true);
+        return;
+      }
       renderer.render(scene, camera);
       const canvas = document.getElementById('threeCanvas');
       if (!canvas) return;
-      const dataUrl = canvas.toDataURL('image/png');
-      m.thumbnailDataUrl = dataUrl;
+      setDrawerHeroStatus('Saving 3D snapshot...');
+      const compact = await resizeDataUrl(canvas.toDataURL('image/png'), 360);
+      m.thumbnailDataUrl = compact;
       delete m.thumbnailIsPlaceholder;
-      drawerPhotoUrl = dataUrl;
+      detectedPlaceholderModelIds.delete(m.id);
+      drawerPhotoUrl = compact;
       saveModels();
-      syncModelToFirebase(m);
+      setDrawerHeroStatus(cloudConfig.firebaseUrl ? 'Syncing 3D snapshot to Firebase...' : '3D snapshot saved locally!');
+      const syncRes = await syncModelToFirebase(m);
+      if (syncRes.ok) {
+        setDrawerHeroStatus('3D snapshot saved & synced to Firebase!');
+      } else if (!syncRes.skipped) {
+        const authHint = syncRes.status === 401 ? ' — sign in under Setup' : '';
+        setDrawerHeroStatus(`Snapshot saved locally, but Firebase sync failed (${syncRes.error || 'error'}${authHint}).`, true);
+      }
     }
 
     async function processIngestedFile(file) {
