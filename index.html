@@ -231,6 +231,7 @@
           <option value="makerworld">MakerWorld</option>
           <option value="printables">Printables</option>
           <option value="thingiverse">Thingiverse</option>
+          <option value="creality">Creality Print</option>
           <option value="other">Other</option>
         </select>
         <select id="filterStatus" onchange="renderAll()" class="vault-input px-3 py-2 text-xs">
@@ -271,6 +272,9 @@
         </button>
         <button onclick="jumpSearch('https://www.thingiverse.com/search?q=')" class="vault-btn-ghost px-3.5 py-2 text-xs font-medium">
           Thingiverse ↗
+        </button>
+        <button onclick="jumpSearch('https://www.crealitycloud.com/search?q=')" class="vault-btn-ghost px-3.5 py-2 text-xs font-medium">
+          Creality Print ↗
         </button>
         <button onclick="jumpSearch('https://thangs.com/search/')" class="vault-btn-ghost px-3.5 py-2 text-xs font-medium">
           Thangs ↗
@@ -324,6 +328,7 @@
               <option value="makerworld">MakerWorld</option>
               <option value="printables">Printables</option>
               <option value="thingiverse">Thingiverse</option>
+              <option value="creality">Creality Print</option>
               <option value="other">Other</option>
             </select>
           </div>
@@ -2406,6 +2411,7 @@
       if (l.includes('makerworld')) sel.value = 'makerworld';
       else if (l.includes('printables')) sel.value = 'printables';
       else if (l.includes('thingiverse')) sel.value = 'thingiverse';
+      else if (l.includes('creality')) sel.value = 'creality';
       else sel.value = 'other';
       toggleSourceFields();
       switchTab('ingest');
@@ -3146,17 +3152,22 @@
       if (lower.includes('makerworld.com') || lower.includes('makerworld')) return { sourceType: 'makerworld', url };
       if (lower.includes('printables.com') || lower.includes('printables')) return { sourceType: 'printables', url };
       if (lower.includes('thingiverse.com') || lower.includes('thingiverse') || /^thing[_-]\d+/i.test(lower)) return { sourceType: 'thingiverse', url };
-      if (lower.includes('cults3d.com') || lower.includes('thangs.com')) return { sourceType: 'other', url };
+      if (lower.includes('crealitycloud.com') || lower.includes('creality.com') || lower.includes('creality')) return { sourceType: 'creality', url };
+      if (lower.includes('cults3d.com') || lower.includes('thangs.com') || /^https?:\/\//i.test(url)) return { sourceType: 'other', url };
       return { sourceType: '', url: '' };
     }
 
     function autoDetectSourceFromUrl() {
-      const url = document.getElementById('formUrl').value.toLowerCase();
+      const url = (document.getElementById('formUrl')?.value || '').trim().toLowerCase();
       const sel = document.getElementById('formSourceType');
+      if (!sel) return;
       if (url.includes('makerworld.com')) sel.value = 'makerworld';
       else if (url.includes('printables.com')) sel.value = 'printables';
       else if (url.includes('thingiverse.com')) sel.value = 'thingiverse';
-      else if (url.includes('cults3d.com') || url.includes('thangs.com')) sel.value = 'other';
+      else if (url.includes('crealitycloud.com') || url.includes('creality.com')) sel.value = 'creality';
+      else if (/^https?:\/\//i.test(url)) {
+        if (sel.value === 'personal') sel.value = 'other';
+      }
       toggleSourceFields();
     }
 
@@ -3432,7 +3443,7 @@
         createdAt: new Date().toISOString(),
         source: {
           isPersonalDesign: isP,
-          siteName: isP ? 'Personal CAD' : st,
+          siteName: isP ? 'Personal CAD' : ({ makerworld: 'MakerWorld', printables: 'Printables', thingiverse: 'Thingiverse', creality: 'Creality Print', other: 'External' }[st] || st),
           url: isP ? (personalRef || `local://${cadTool.toLowerCase().replace(/\s+/g, '-')}/${title.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${designVersion}`) : extUrl,
           author: isP ? 'Keith' : (document.getElementById('formAuthor').value.trim() || 'Designer'),
           cadTool: isP ? cadTool : null,
@@ -3995,6 +4006,7 @@
       if (/makerworld\.com/i.test(val)) { m.sourceType = 'makerworld'; m.source.siteName = 'MakerWorld'; }
       else if (/printables\.com/i.test(val)) { m.sourceType = 'printables'; m.source.siteName = 'Printables'; }
       else if (/thingiverse\.com/i.test(val)) { m.sourceType = 'thingiverse'; m.source.siteName = 'Thingiverse'; }
+      else if (/crealitycloud\.com|creality\.com/i.test(val)) { m.sourceType = 'creality'; m.source.siteName = 'Creality Print'; }
       saveModels();
       syncModelToFirebase(m);
       showQaStatus(`Updated source reference for "${m.title}".`);
@@ -5083,11 +5095,19 @@
       switchTab('ingest');
       if (title) {
         document.getElementById('formTitle').value = title;
-        autoSuggestCategoryFromTitle();
       }
+      const sourceSel = document.getElementById('formSourceType');
       if (url) {
         document.getElementById('formUrl').value = url;
         autoDetectSourceFromUrl();
+        if (sourceSel && sourceSel.value === 'personal') {
+          sourceSel.value = 'other';
+        }
+        toggleSourceFields();
+      } else if (isShareTarget || isBookmarklet) {
+        if (sourceSel && sourceSel.value === 'personal') {
+          sourceSel.value = 'other';
+        }
         toggleSourceFields();
       }
       if (author) document.getElementById('formAuthor').value = author;
