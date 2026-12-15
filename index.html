@@ -424,14 +424,14 @@
 
     <!-- TAB 5: QA/QC AUDIT & INTEGRITY -->
     <section id="view-qa" class="hidden space-y-5">
-      <div class="vault-card p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+      <div class="vault-card p-5 space-y-3.5">
         <div class="space-y-1">
           <h2 class="text-sm font-bold">Vault QA/QC & File-Metadata Integrity</h2>
           <p class="text-xs" style="color: var(--muted);">
             Audit and resolve missing preview pictures, missing source references/URLs, uncategorized models, metadata missing associated files, and orphaned files without metadata.
           </p>
         </div>
-        <div class="flex items-center gap-2 flex-wrap shrink-0">
+        <div class="flex flex-wrap items-center gap-2">
           <button onclick="batchGenerateMissingPictures(false)" class="vault-btn-primary px-3 py-1.5 text-xs">
             Extract Missing Previews
           </button>
