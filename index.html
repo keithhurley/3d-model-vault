@@ -1974,18 +1974,14 @@
         formEl.innerHTML = vaultCategories.map((c) => `<option value="${c.replace(/"/g, '&quot;')}">${c}</option>`).join('');
         if (currentFormVal && vaultCategories.includes(currentFormVal)) {
           formEl.value = currentFormVal;
+        } else if (vaultCategories.includes('Uncategorized')) {
+          formEl.value = 'Uncategorized';
         }
       }
     }
 
     function autoSuggestCategoryFromTitle() {
-      const title = document.getElementById('formTitle')?.value || '';
-      const formEl = document.getElementById('formCategory');
-      if (!formEl || !title.trim()) return;
-      const suggested = inferCategoryFromText(title);
-      if (suggested !== 'Uncategorized') {
-        formEl.value = suggested;
-      }
+      // Keep new items defaulted to Uncategorized unless the user explicitly changes the category dropdown.
     }
 
     function inferFileRole(ext, isOriginal) {
@@ -3397,10 +3393,7 @@
         return;
       }
 
-      const categorySel = document.getElementById('formCategory')?.value;
-      const category = (categorySel && categorySel !== 'Uncategorized')
-        ? categorySel
-        : inferCategoryFromText(title);
+      const category = document.getElementById('formCategory')?.value || 'Uncategorized';
 
       const status = document.getElementById('formStatus').value;
       const modelId = 'm_' + Math.random().toString(36).slice(2, 8);
@@ -3541,6 +3534,9 @@
 
       const statusSel = document.getElementById('formStatus');
       if (statusSel) statusSel.value = 'archived';
+
+      const catSel = document.getElementById('formCategory');
+      if (catSel && vaultCategories.includes('Uncategorized')) catSel.value = 'Uncategorized';
 
       const optEl = document.getElementById('optionalSpecs');
       if (optEl) optEl.classList.add('hidden');

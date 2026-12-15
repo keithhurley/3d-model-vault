@@ -362,7 +362,7 @@ function handleIngestUrl_(payload) {
     description: scraped.description || '',
     sourceType: sourceType,
     ingestionState: 'needs_files', // Marked until STL/3MF/G-code is attached
-    category: payload.category || 'Inbox',
+    category: payload.category || 'Uncategorized',
     tags: payload.tags || [sourceType],
     createdAt: now,
     updatedAt: now,
